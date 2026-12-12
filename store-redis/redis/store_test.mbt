@@ -147,6 +147,19 @@ async test "RS2 190KB 载荷往返等值，且之后连接照旧可用" {
     @redis_client.RedisValue::SimpleString(v) => assert_eq(v, "PONG")
     _ => fail("RS2 大载荷之后的 PING 不是 +PONG")
   }
+  // 服务端回的 `-ERR` 必须上抛成 store 错误，**不许**当成值返回：`GET` 若把它读成空值，
+  // 上层就把「命令失败」读成「这条会话不存在」。连接本身没坏，紧接着 PING 仍是 PONG。
+  let refused = try {
+    let _ = store.ask(["NOSUCHCOMMAND"])
+    "no error raised"
+  } catch {
+    err => err.message()
+  }
+  assert_true(refused.has_prefix("store error: NOSUCHCOMMAND failed"))
+  match store.ask(["PING"]) {
+    @redis_client.RedisValue::SimpleString(v) => assert_eq(v, "PONG")
+    _ => fail("RS2 报过 -ERR 之后的 PING 不是 +PONG")
+  }
   let _ = wipe(store, realm)
 }
 
@@ -379,6 +392,159 @@ async test "RS8 sweep 真数得出脏成员，收尾自证无残骸" {
   }
   let _ = wipe(store, realm)
   // 自证：这个 realm 名下一个键都不该留（连索引一起）
+  assert_eq(store.scan_keys("\{realm}:*").length(), 0)
+}
+
+///|
+/// RS9：**同一实例** 8 路并发登录。判据与 `store-file` 的 FS13/FS14 同尺——0 条错误，
+/// 而且 8 条会话键都还读得回原值。
+///
+/// 八路各用各的账号：族键 CAS 的争抢由 RS6 钉着，这两条钉的是「一条连接上并发读写」。
+/// 八路共用一条连接时，错位读不会大喊大叫——`SET`/`PEXPIREAT` 的应答长一个样，
+/// 要等某一路读走别人的帧才会露头（`PEXPIREAT` 读成别的帧 ⇒ `cannot set expiry`，
+/// `GET` 读到别人的 `$-1` ⇒ 在线的会话被判成 `UnknownToken`），所以每条都要当场回读。
+async test "RS9 同一实例 8 路并发登录：零错误、会话键都还能回读" {
+  if !enabled() {
+    println("SKIP RS9: 未设 MT_REDIS_TEST=1")
+    return
+  }
+  let realm = "mtrs9"
+  let store = open(realm)
+  defer store.close()
+  // 八路各用各的账号与设备：族键 CAS 的争抢由 RS6 钉着，这两条钉的是同一条连接上的
+  // 并发读写。载荷走 `SessionRecord` 的正常编码（设备名带中文），这样收尾的
+  // `scan_sessions` 还能把它解回在线列表——随手往后拼字段会把载荷拼成解不开的串。
+  let plan : Array[(String, String, String)] = []
+  for i in 0..<8 {
+    let user = "u9-\{i}"
+    let token = "tk9-\{i}"
+    let payload = @port.SessionRecord::make(
+      user,
+      @port.Device::of("华为Mate60Pro/微信8.0.44"),
+      1_000L + i.to_int64(),
+      FAR,
+    ).encode()
+    plan.push((user, token, payload))
+  }
+  let errors : Array[String] = []
+  @async.with_task_group() <| group => {
+    for i in 0..<8 {
+      group.spawn_bg() <| () => {
+        let (user, token, payload) = plan[i]
+        try {
+          let _ = store.set(store.keys.token(token), payload, FAR)
+          let _ = store.apply(
+            @port.AddToken(
+              user,
+              @port.Device::of("华为Mate60Pro/微信8.0.44"),
+              token,
+              FAR,
+              1_000L + i.to_int64(),
+            ),
+          )
+          match store.get(store.keys.token(token)) {
+            None => errors.push("RS9 \{token} 写后回读缺失")
+            Some(back) =>
+              if back != payload {
+                errors.push("RS9 \{token} 写后回读不等值")
+              }
+          }
+        } catch {
+          err => errors.push("RS9 \{token}: \{err.message()}")
+        }
+      }
+    }
+  }
+  assert_eq(errors, [])
+  // 组散之后从主任务再读一遍：八条会话原值、族键认得全、在线列表恰好八条
+  for (user, token, payload) in plan {
+    match store.get(store.keys.token(token)) {
+      None => fail("RS9 收尾时 \{token} 读不到")
+      Some(back) => assert_eq(back, payload)
+    }
+    match store.get(store.keys.family(user)) {
+      None => fail("RS9 收尾时 \{user} 的族键读不到")
+      Some(blob) =>
+        match @port.FamilyRecord::decode(blob) {
+          None => fail("RS9 收尾时 \{user} 的族键解不开")
+          Some(record) => assert_true(record.has_token(token))
+        }
+    }
+  }
+  assert_eq(store.scan_sessions(@port.SessionFilter::all(), "", 20).items.length(), 8)
+  assert_eq(wipe(store, realm), 17)
+  // 自证：本 realm 一个键都不该留（连索引一起）
+  assert_eq(store.scan_keys("\{realm}:*").length(), 0)
+}
+
+///|
+/// RS10：**同一实例** 8 路并发 `GET`。先串行 20 次当对照档，再 8 路 × 25 次 = 200 次并发，
+/// 每一次都必须等于写入值（含中文，按字节比）。
+///
+/// 判据必须是逐次等值而不是「没抛错」：一条错位的 `GET` 读到别人的帧照样是一帧合法的
+/// `$<len>`，它不报错，只给出别人的值或者 `$-1`——那正是线上 `not login: UnknownToken`
+/// 的形状。
+async test "RS10 8 路并发 GET 回读：串行 20 + 并发 200 次全部等值" {
+  if !enabled() {
+    println("SKIP RS10: 未设 MT_REDIS_TEST=1")
+    return
+  }
+  let realm = "mtrs10"
+  let store = open(realm)
+  defer store.close()
+  let key = store.keys.token("tk10")
+  let payload = session_payload("u10", FAR) +
+    "|ua:华为Mate60Pro/微信8.0.44 张三 · 并发回读"
+  let want = @encoding/utf8.encode(payload)
+  let _ = store.set(key, payload, FAR)
+  // 串行 20 次：不并发时本来就该全绿，用来证明判据本身不空转
+  let mut serial_bad = 0
+  for _ in 0..<20 {
+    match store.get(key) {
+      None => serial_bad += 1
+      Some(back) =>
+        if @encoding/utf8.encode(back) != want {
+          serial_bad += 1
+        }
+    }
+  }
+  assert_eq(serial_bad, 0)
+  let errors : Array[String] = []
+  let bad : Array[String] = []
+  @async.with_task_group() <| group => {
+    for lane in 0..<8 {
+      group.spawn_bg() <| () => {
+        for round in 0..<25 {
+          try {
+            match store.get(key) {
+              None => bad.push("lane\{lane}/round\{round}: 读作缺失")
+              Some(back) =>
+                if @encoding/utf8.encode(back) != want {
+                  bad.push("lane\{lane}/round\{round}: 字节不等值")
+                }
+            }
+          } catch {
+            err => errors.push("lane\{lane}/round\{round}: \{err.message()}")
+          }
+        }
+      }
+    }
+  }
+  println(
+    "RS10 serial=20 concurrent=200 errors=\{errors.length()} bad=\{bad.length()}",
+  )
+  assert_eq(errors, [])
+  assert_eq(bad, [])
+  // 200 次并发之后连接必须还正着：再读一次等值 + PING 仍是 +PONG
+  match store.get(key) {
+    None => fail("RS10 收尾回读缺失")
+    Some(back) => assert_true(@encoding/utf8.encode(back) == want)
+  }
+  match store.ask(["PING"]) {
+    @redis_client.RedisValue::SimpleString(v) => assert_eq(v, "PONG")
+    other => fail("RS10 收尾 PING 不是 +PONG：\{other}")
+  }
+  let _ = wipe(store, realm)
   assert_eq(store.scan_keys("\{realm}:*").length(), 0)
 }
 
