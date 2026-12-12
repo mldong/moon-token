@@ -585,3 +585,32 @@ async test "RM5 内存版枚举的序，我的排序函数原样复现" {
   // 5000 最新在前；两个 4000 同刻按 token 倒排（tk-d 在 tk-b 前）
   assert_eq(memory_order.join(","), "tk-e,tk-d,tk-b,tk-a")
 }
+///|
+/// RS11：`close()` 之后不再发命令、不再重建；重复 `close()` 幂等。
+///
+/// 这条钉的是 issue #2 复盘里的第 2 条：旧实现 `close()` 只关 fd、摘掉闸表行，
+/// 在途请求醒来会走 `recover → dial` 把连接重建回来（而且行已摘掉，没人再关它），
+/// 下一路 `ask` 又新建一行新 Mutex ⇒ 同一 client 上又出现两个读者。
+async test "RS11 close 之后 ask 被拒且不重连，重复 close 幂等" {
+  if !enabled() {
+    println("SKIP RS11: 未设 MT_REDIS_TEST=1")
+    return
+  }
+  let store = open("mtrs11")
+  let key = store.keys.token("tk11")
+  let _ = store.set(key, session_payload("u11", FAR), FAR)
+  store.close()
+  // 幂等：不能 panic，也不该去 dial
+  store.close()
+  let raised = try {
+    let _ = store.get(key)
+    "no error raised"
+  } catch {
+    err => err.message()
+  }
+  assert_true(raised.has_prefix("store error: redis store is closed"))
+  // 收尾：store 已关，换一个开着的实例把本 realm 的键清掉（自证无残骸）
+  let cleaner = open("mtrs11")
+  defer cleaner.close()
+  assert_eq(wipe(cleaner, "mtrs11"), 1)
+}

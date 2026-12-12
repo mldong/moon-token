@@ -64,13 +64,16 @@ priv struct Link {
   /// 重建参数。不是 `open` 造出来的实例（两个字段都是公开的，外面能自己拼一个）
   /// 没有这一段，那一档重建会如实上抛而不是假装恢复。
   spec : Spec?
+  /// `close()` 之后置真。在途请求醒来时看见它就不许再把连接重建回来——那条新连接
+  /// 已经不在闸表里，没人会再关它；同一实例后续的 `ask` 也用这一档直接拒掉。
+  mut closed : Bool
 }
 
 ///|
 /// 闸表的容器。这一版语言不支持模块级 `let mut`，可变集合只能挂在不可变绑定的
 /// 可变字段上。
 priv struct Links {
-  mut rows : Array[Link]
+  rows : Array[Link]
 }
 
 ///|
@@ -80,6 +83,12 @@ priv struct Links {
 /// （哪怕 `priv`）接口文件 pkg.generated.mbti 就会多出 `// private fields` 一行，而这次
 /// 改动的硬约束是「公开面逐字不变」（`ask()` 签名与 mbti 都不动）。单线程协作调度下
 /// 这张表的「查—插」之间没有挂起点，不会自己和自己抢。
+///
+/// **身份判据的前提**：`physical_equal(origin, client)` 成立，靠的是 MoonBit 的 struct 值
+/// 是共享引用——同一份值的多份绑定物理相等，`open` 里 push 的 `origin` 与返回给调用方的
+/// `client` 是同一份。这条语义要是变了（比如将来 struct 改成按值复制），闸会静默失效，
+/// 但 RS9/RS10 会立刻红（并发串帧 ⇒ 回读不等值 / 进程 abort），不靠注释兜着。
+/// 表不随「开—关」变瘦：关掉的行走 `closed` 档，进程内 store 实例本来就是个位数。
 let links : Links = { rows: [] }
 
 ///|
@@ -132,49 +141,58 @@ pub async fn RedisStore::open(
     mu: @async.Mutex(),
     live: client,
     spec: Some(spec),
+    closed: false,
   })
   { client, keys: @port.KeySpace::of(realm), }
 }
 
 ///|
-/// 取本实例那一行闸；外面自己拼的实例（没有登记过）就地补一行，闸照样生效。
-fn RedisStore::link(self : RedisStore) -> Link {
+/// 查本实例那一行闸，**不创建**。`link()` 与 `close()` 共用这一个判据。
+fn RedisStore::find_link(self : RedisStore) -> Link? {
   for row in links.rows {
     if physical_equal(row.origin, self.client) {
-      return row
+      return Some(row)
     }
   }
-  let row : Link = {
-    origin: self.client,
-    mu: @async.Mutex(),
-    live: self.client,
-    spec: None,
-  }
-  links.rows.push(row)
-  row
+  None
 }
 
 ///|
-/// 摘掉并返回本实例那一行。表不该随「开—关」长胖。
-fn RedisStore::unlink(self : RedisStore) -> Link? {
-  let keep : Array[Link] = []
-  let mut found : Link? = None
-  for row in links.rows {
-    if found is None && physical_equal(row.origin, self.client) {
-      found = Some(row)
-    } else {
-      keep.push(row)
+/// 取本实例那一行闸；外面自己拼的实例（没有登记过）就地补一行，闸照样生效。
+fn RedisStore::link(self : RedisStore) -> Link {
+  match self.find_link() {
+    Some(row) => row
+    None => {
+      let row : Link = {
+        origin: self.client,
+        mu: @async.Mutex(),
+        live: self.client,
+        spec: None,
+        closed: false,
+      }
+      links.rows.push(row)
+      row
     }
   }
-  links.rows = keep
-  found
 }
 
 ///|
+/// 关闭。签名保持同步不变，但**先在闸表里置 `closed` 再关 fd**：
+/// - 在途请求醒来拿到的是 `store is closed`，不会去 `dial` 一条没人再关的新连接；
+/// - 之后任何 `ask` 也在同一档被拒，不会拿一条已关的连接继续发命令；
+/// - 重复 `close()` 是幂等空操作（测试到处 `defer store.close()`）。
+///
+/// 不等闸是有意的：`close()` 常出现在进程退出路径上，等一条卡住的请求会把退出拖死；
+/// 代价是那一刻的在途请求以 `store error` 结束——正是要的形状，不是静默续命。
 pub fn RedisStore::close(self : RedisStore) -> Unit {
-  match self.unlink() {
-    // 关的是**当前**那条：重建过的话 `self.client` 已经是关掉的旧连接了
-    Some(row) => row.live.close()
+  match self.find_link() {
+    Some(row) =>
+      if row.closed {
+        ()
+      } else {
+        row.closed = true
+        row.live.close()
+      }
     None => self.client.close()
   }
 }
@@ -188,9 +206,12 @@ priv suberror LinkLost {
 }
 
 ///|
-/// oboard/redis 0.2.3 读帧器的失败词汇（该版本在 `moon.mod` 里钉死）。
+/// oboard/redis **0.2.3** 读帧器的失败词汇（该版本在 `moon.mod` 里钉死）。
 /// 这些消息只可能由**读帧**产生：服务端的应答永远是 `ERR …` / `WRONGTYPE …` 那一路。
 /// 认不出来的按「服务端应答」处理——宁可少重建一次，也不把真的 `-ERR` 吞成重建。
+///
+/// ⚠ 升 `oboard/redis` 时先过这条：0.3.0 已经改了文案（`Invalid bulk length` 无冒号、
+/// 类型名 `RedisClient`→`Client`）。词表对不上就会静默漏判，把帧错当成服务端应答。
 fn framing_fault(msg : String) -> Bool {
   let markers : Array[String] = [
     "Connection closed",
@@ -204,20 +225,53 @@ fn framing_fault(msg : String) -> Bool {
 }
 
 ///|
+/// 读帧失败可能藏在数组元素里：`read_array` 把每个元素的 `read_value()` 结果直接 push，
+/// 元素坏掉时顶层拿到的是 `Array([… Error("Connection closed") …])` 而不是 `Error`。
+/// 只认顶层 `Error` 会把这一档漏成「值缺失」（`text_of(Error) => None`），与这次要消灭的
+/// `UnknownToken` 假象同形，所以这里递归扫一遍。返回第一处帧错文案，没有就 `None`。
+fn framing_error_of(reply : @redis_client.RedisValue) -> String? {
+  match reply {
+    @redis_client.RedisValue::Error(msg) =>
+      if framing_fault(msg) {
+        Some(msg)
+      } else {
+        None
+      }
+    @redis_client.RedisValue::Array(items) => {
+      for item in items {
+        match framing_error_of(item) {
+          Some(msg) => return Some(msg)
+          None => ()
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+///|
 /// 连接层失败之后，这条命令能不能原样重放一次。
 ///
-/// 允许：`GET`/`MGET`/`SCAN` 这类读、`SET`/`DEL`/`PEXPIREAT`/`ZADD`/`ZREM` 这类
-/// 幂等写，以及族 CAS 那条 `EVAL`——脚本先比对旧值再写，重放等价于「再来一次 CAS」，
-/// 最坏是白跑一轮。重试只在「读帧出错」这一档发生，且只发生一次。
+/// **白名单**，不是黑名单：新加命令时被迫在这里想一下它幂不幂等，而不是静默获得重放权。
+/// 重试只在「读帧出错」这一档发生，且只发生一次。
+///
+/// 允许：`GET`/`MGET`/`SCAN`/`PING` 这类读、`SET`/`DEL`/`PEXPIREAT` 这类幂等写、
+/// `ZADD`/`ZREM`/`ZRANGE` 这类集合操作，以及族 CAS 那条 `EVAL`——脚本先比对旧值再写，
+/// 重放等价于「再来一次 CAS」，最坏是白跑一轮。
 ///
 /// 不允许：`get_and_del` 那条 `EVAL`。它取完就删，若服务端已经执行而应答丢了，
 /// 重放只能读到 nil——那正好把「连接坏了」伪装成「令牌不存在」，和这次要消灭的
 /// `UnknownToken` 假象一模一样。这一条直接上抛，让调用方看见真实的 store 错误。
 fn replayable(args : Array[String]) -> Bool {
-  if args.length() >= 2 && args[0] == "EVAL" {
-    args[1] != get_and_del_script
-  } else {
-    true
+  if args.length() == 0 {
+    return false
+  }
+  match args[0] {
+    "GET" | "MGET" | "SCAN" | "PING" => true
+    "SET" | "DEL" | "PEXPIREAT" | "ZADD" | "ZREM" | "ZRANGE" => true
+    "EVAL" => args.length() >= 2 && args[1] != get_and_del_script
+    _ => false
   }
 }
 
@@ -230,19 +284,17 @@ async fn ask_once(
   let reply = link.live.send(args) catch {
     err => raise LinkLost("transport error while sending \{args[0]}: \{err}")
   }
-  match reply {
-    @redis_client.RedisValue::Error(msg) =>
-      if framing_fault(msg) {
-        // 帧读坏了就是连接坏了：**不许**把它降级成「值不存在」（`$-1` 的语义）。
-        // `read_bulk` 里 `read_exactly` 失败也走到这一档——上游把它兜成一条
-        // `Connection closed while reading bulk reply` 的 `Error`；以前这条只会被映射成
-        // store error，连接既不关也不重建，错位字节留在读缓冲里，之后每条命令都错下去。
-        raise LinkLost("cannot read reply of \{args[0]}: \{msg}")
-      } else {
-        // 服务端回的错：连接本身是好的，原样交给 `ask` 映射
-        reply
-      }
-    other => other
+  // 帧错可能藏在数组元素里（`MGET`/`SCAN` 的某个元素坏掉），所以用递归拦。
+  // 顶层 `Error` 与服务端回的 `-ERR` 在这里分家：前者是连接坏了（建），后者是命令失败（不建）。
+  match framing_error_of(reply) {
+    Some(msg) =>
+      // 帧读坏了就是连接坏了：**不许**把它降级成「值不存在」（`$-1` 的语义）。
+      // `read_bulk` 里 `read_exactly` 失败也走到这一档——上游把它兜成一条
+      // `Connection closed while reading bulk reply` 的 `Error`；以前这条只会被映射成
+      // store error，连接既不关也不重建，错位字节留在读缓冲里，之后每条命令都错下去。
+      raise LinkLost("cannot read reply of \{args[0]}: \{msg}")
+    // 服务端回的错：连接本身是好的，原样交给 `ask` 映射
+    None => reply
   }
 }
 
@@ -251,6 +303,11 @@ async fn ask_once(
 /// 坏连接必须先**真关掉**——留着不用也没用，两个读者挂同一个 fd 会踩异步运行时的
 /// `wait_read` 断言，那是整进程 abort，不是一条命令失败。
 async fn rebuild(link : Link) -> Unit raise @port.TokenError {
+  if link.closed {
+    raise @port.Store(
+      "redis store is closed: the connection failed while shutting down, so it is not rebuilt (a rebuilt connection would have no owner to close it)",
+    )
+  }
   link.live.close()
   match link.spec {
     None =>
@@ -289,6 +346,11 @@ pub async fn RedisStore::ask(
   args : Array[String],
 ) -> @redis_client.RedisValue raise @port.TokenError {
   let link = self.link()
+  // 关掉之后不发命令：连接已经被 `close()` 交还给内核了，拿它发只会拿到一堆假的
+  // `LinkLost`，再去重建又造出一条没人关的连接。所以在两个位置各拦一次（进锁前、等锁后）。
+  if link.closed {
+    raise @port.Store("redis store is closed")
+  }
   // 「写命令 + 读应答」是一个不可分割的动作，闸就压在整段上：两个任务交替读写会各自
   // 读到对方的 RESP 帧（`PEXPIREAT` 读成别的帧 ⇒ cannot set expiry；`GET` 读到别人的
   // `$-1` ⇒ 在线的会话被判成 UnknownToken），最坏两个读者挂同一个 fd，撞上运行时的
@@ -296,6 +358,10 @@ pub async fn RedisStore::ask(
   link.mu.acquire()
   // 清理走 errdefer 而不是 catch：将来 catch 不再捕获取消，拿它放闸会在取消路径上漏闸
   errdefer link.mu.release()
+  // 等闸期间可能被 `close()`（它在另一个协程里同步跑完）：置了 closed 就不再碰连接。
+  if link.closed {
+    raise @port.Store("redis store is closed")
+  }
   let reply = ask_once(link, args) catch {
     LinkLost(why) => recover(link, args, why)
   }
