@@ -77,7 +77,7 @@ priv struct Links {
 /// 包级闸表：一条连接一行，按 `client` 的**物理身份**查。
 ///
 /// 为什么不放进 `RedisStore` 的字段里：那个结构体是 `pub(all)` 的，多一个字段
-/// （哪怕 `priv`）`pkg.generated.mbti` 就会多出 `// private fields` 一行，而这次
+/// （哪怕 `priv`）接口文件 pkg.generated.mbti 就会多出 `// private fields` 一行，而这次
 /// 改动的硬约束是「公开面逐字不变」（`ask()` 签名与 mbti 都不动）。单线程协作调度下
 /// 这张表的「查—插」之间没有挂起点，不会自己和自己抢。
 let links : Links = { rows: [] }
