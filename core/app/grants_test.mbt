@@ -1,5 +1,5 @@
 ///|
-/// A31–A39：授权快照（`P:`）与供数端口的三场景。
+/// A31–A39、A44、A59–A60：授权快照（`P:`）与供数端口的三场景（含并发取数合并）。
 ///
 /// 为什么必须带计数探针：**只测"权限判得对"是测不出缓存的**——缓存彻底坏了判定照样对，
 /// 只是每请求多问业务一次。所以这组用例的承重断言是"问了几次"，判定结果只是配角。
@@ -329,6 +329,170 @@ async test "A44 按枚踢只作废那一枚的快照：同账号另一枚仍吃�
   assert_eq(code, @port.KickedOut.code())
   // 留下的那枚必须还吃自己的快照：判定照旧、提问数不涨
   assert_true(auth.has_permission(keep, ["user:info"]))
+  assert_eq(probe.calls, 6)
+  @port.set_clock(None)
+}
+
+///|
+/// A59 的慢供数探针：每个方法先真挂起一下，把并发请求压进同一个在途窗口。
+/// 探针单独放 `slow_probe`，不碰其它用例共用的 `probe`——测试驱动会并跑 10 个用例，
+/// 本用例一旦挂起，共享探针与全局假时钟都可能被同批其它用例改掉。
+struct SlowPerms {}
+
+///|
+let slow_probe : GrantProbe = {
+  calls: 0,
+  perms: [],
+  roles: [],
+  super_admin: false,
+  extras: [],
+}
+
+///|
+fn reset_slow_probe(
+  perms : Array[String],
+  roles : Array[String],
+  super_admin : Bool,
+) -> Unit {
+  slow_probe.calls = 0
+  slow_probe.extras = []
+  slow_probe.perms = perms
+  slow_probe.roles = roles
+  slow_probe.super_admin = super_admin
+}
+
+///|
+pub impl @port.PermissionProvider for SlowPerms with fn get_permissions(
+  _self,
+  _login_id,
+  _device,
+  extra,
+) {
+  slow_probe.calls += 1
+  slow_probe.extras.push(extra)
+  @async.sleep(20)
+  slow_probe.perms
+}
+
+///|
+pub impl @port.PermissionProvider for SlowPerms with fn get_roles(
+  _self,
+  _login_id,
+  _device,
+  extra,
+) {
+  slow_probe.calls += 1
+  slow_probe.extras.push(extra)
+  @async.sleep(20)
+  slow_probe.roles
+}
+
+///|
+pub impl @port.PermissionProvider for SlowPerms with fn is_super_admin(
+  _self,
+  _login_id,
+  _device,
+  extra,
+) {
+  slow_probe.calls += 1
+  slow_probe.extras.push(extra)
+  @async.sleep(20)
+  slow_probe.super_admin
+}
+
+///|
+pub extend SlowPerms with @port.PermissionProvider::{
+  get_permissions,
+  get_roles,
+  is_super_admin,
+}
+
+///|
+fn slow_grant_auth(
+  config : @app.TokenConfig,
+) -> @app.TokenAuth[@mem.MemoryStore, SlowPerms] {
+  @app.TokenAuth::new(
+    "grant-slow",
+    config,
+    @mem.MemoryStore::new("grant-slow"),
+    SlowPerms:: {},
+    @style.opaque_style(),
+  )
+}
+
+///|
+async fn concurrent_access(
+  auth : @app.TokenAuth[@mem.MemoryStore, SlowPerms],
+  token : String,
+) -> Array[Bool] {
+  let results : Array[Bool] = []
+  @async.with_task_group() <| group => {
+    for i in 0..<8 {
+      group.spawn_bg() <| () => {
+        if i % 2 == 0 {
+          results.push(auth.has_permission(token, ["user:info"]))
+        } else {
+          results.push(auth.has_role(token, ["user:role"]))
+        }
+      }
+    }
+  }
+  results
+}
+
+///|
+async test "A59 同一会话首次并发请求合并取数：8 路只问业务一轮" {
+  // 不注入假时钟：本用例会挂起等慢供数，其它用例临时改了全局时钟再还原也不会把会话熬过期
+  reset_slow_probe(["user:info"], ["user", "user:role"], false)
+  let auth = slow_grant_auth(@app.TokenConfig::default())
+  let t = auth.login("u1", device="pc").token
+  let results = concurrent_access(auth, t)
+  assert_eq(results.length(), 8)
+  for ok in results {
+    assert_true(ok)
+  }
+  // 三个供数方法各一次；不是 8 路各问一轮的 24 次
+  assert_eq(slow_probe.calls, 3)
+  // 回填之后继续吃快照，不再问业务
+  assert_true(auth.has_permission(t, ["user:info"]))
+  assert_eq(slow_probe.calls, 3)
+  // 作废快照进入下一窗口：再并发 8 路仍只合并成一轮取数
+  assert_eq(auth.invalidate_grants("u1"), 1)
+  slow_probe.calls = 0
+  let next = concurrent_access(auth, t)
+  assert_eq(next.length(), 8)
+  for ok in next {
+    assert_true(ok)
+  }
+  assert_eq(slow_probe.calls, 3)
+}
+
+///|
+struct GrantClock {
+  mut ms : Int64
+}
+
+///|
+let grant_clock : GrantClock = { ms: 9_900_000L }
+
+///|
+async test "A60 快照到期即进入新窗口：过期后重新取数一轮" {
+  grant_clock.ms = 9_900_000L
+  @port.set_clock(Some(fn() { grant_clock.ms }))
+  reset_probe(["user:info"], ["user"], false)
+  let cfg = @app.TokenConfig::default()
+  cfg.timeout = @port.Duration::from_hours(1L)
+  let auth = grant_auth_with(cfg)
+  let t = auth.login("u1", device="pc").token
+  assert_true(auth.has_permission(t, ["user:info"]))
+  assert_eq(probe.calls, 3)
+  // 滑动续期把会话到期点推后（快照 TTL 不跟着搬，仍按建快照时的到期点算）
+  grant_clock.ms += 1_800_000L
+  auth.check_login(t) |> ignore
+  assert_eq(probe.calls, 3)
+  // 越过旧快照到期点（t0+1h+5m 保留窗）但会话经续期仍有效：新窗口重新取一轮
+  grant_clock.ms += 2_100_000L
+  assert_true(auth.has_permission(t, ["user:info"]))
   assert_eq(probe.calls, 6)
   @port.set_clock(None)
 }

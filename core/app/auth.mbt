@@ -4,6 +4,27 @@
 /// token 一律显式传参（owner 10-01 拍 A 方案：core 保持零 web 依赖）。
 
 ///|
+/// 同一会话授权快照的并发取数闸：同 key 的并发 miss 在闸前排队，
+/// 队首取数并回填快照后其余任务重读命中，因此一个时效窗口内只问业务一轮。
+/// 引用计数归零即从表里摘掉，不在表里留下按 token 累积的空壳。
+priv struct GrantGate {
+  mu : @async.Mutex
+  mut refs : Int
+}
+
+///|
+/// 闸表容器。可变集合挂在不可变绑定的可变字段上（与 store-redis 的闸表同款）。
+/// 为什么不放进 `TokenAuth`：它是 `pub(all)` 结构体，多一个字段（哪怕 `priv`）
+/// 接口文件（pkg.generated.mbti）就会多出 `// private fields` 一行；本修复保持公开面逐字不变。
+/// 单线程协作调度下「查—插」之间没有挂起点，表操作本身不会互相抢。
+priv struct GrantGateTable {
+  rows : Map[String, GrantGate]
+}
+
+///|
+let grant_gates : GrantGateTable = { rows: Map([]) }
+
+///|
 pub(all) struct TokenAuth[S, P] {
   realm : String
   config : TokenConfig
@@ -728,7 +749,46 @@ async fn[S : @port.TokenStore, P] TokenAuth::clear_grants(
 }
 
 ///|
+/// 取该快照键的串行闸：已有则引用计数 +1，没有则新建。
+/// 这段只在 await 之外执行（单事件循环下相当于原子），所以不会出现两个队首；
+/// 计数包含正在等闸的任务，离开时减到 0 才摘表，避免并发收尾时误删新闸。
+fn grant_gate_of(key : String) -> GrantGate {
+  match grant_gates.rows.get(key) {
+    Some(gate) => {
+      gate.refs += 1
+      gate
+    }
+    None => {
+      let gate : GrantGate = { mu: @async.Mutex(), refs: 1 }
+      grant_gates.rows[key] = gate
+      gate
+    }
+  }
+}
+
+///|
+fn release_grant_gate(key : String, gate : GrantGate) -> Unit {
+  gate.refs -= 1
+  if gate.refs == 0 {
+    grant_gates.rows.remove(key) |> ignore
+  }
+}
+
+///|
+async fn[S : @port.TokenStore, P] TokenAuth::cached_grants(
+  self : TokenAuth[S, P],
+  key : String,
+) -> @port.PermissionRecord? raise @port.TokenError {
+  match self.store.get(key) {
+    None => None
+    Some(payload) => @port.PermissionRecord::decode(payload)
+  }
+}
+
+///|
 /// 取授权快照：命中 `P:` 就用，miss 才问业务三个方法并回填。
+/// 同一会话的并发 miss 在 `grant_gates` 的按键闸前排队并重读快照，
+/// 所以一个时效窗口内供数端口至多被问一轮；串行与并发同一条判据。
 /// TTL 跟这条会话同寿（拿它的 `expire_at` 走和 `T:` 同一把尺子 `key_expire_at`）。
 /// 滑动续期不搬动快照的到期，所以长会话大约每个 timeout 窗口回填一次——设计好的行为，不是缺陷。
 async fn[S : @port.TokenStore, P : @port.PermissionProvider] TokenAuth::load_grants(
@@ -740,33 +800,37 @@ async fn[S : @port.TokenStore, P : @port.PermissionProvider] TokenAuth::load_gra
   extra : Map[String, String],
 ) -> @port.PermissionRecord raise @port.TokenError {
   let key = self.keys.grants(token)
-  let cached = match self.store.get(key) {
-    None => None
-    Some(payload) => @port.PermissionRecord::decode(payload)
+  match self.cached_grants(key) {
+    Some(record) => return record
+    None => ()
   }
-  match cached {
-    Some(record) => record
-    None => {
-      let perms = self.perms.get_permissions(login_id, Some(device), extra)
-      let roles = self.perms.get_roles(login_id, Some(device), extra)
-      let super_admin = self.perms.is_super_admin(login_id, Some(device), extra)
-      let record = @port.PermissionRecord::make(
-        login_id,
-        perms,
-        roles,
-        super_admin,
-        @port.now_ms(),
-      )
-      self.store.apply(
-        @port.PutRecord(
-          key,
-          record.encode(),
-          self.config.key_expire_at(expire_at),
-        ),
-      )
-      record
-    }
+  let gate = grant_gate_of(key)
+  defer release_grant_gate(key, gate)
+  gate.mu.acquire()
+  defer gate.mu.release()
+  // 等闸期间可能已经有人回填；重读命中就直接复用，不再问业务。
+  match self.cached_grants(key) {
+    Some(record) => return record
+    None => ()
   }
+  let perms = self.perms.get_permissions(login_id, Some(device), extra)
+  let roles = self.perms.get_roles(login_id, Some(device), extra)
+  let super_admin = self.perms.is_super_admin(login_id, Some(device), extra)
+  let record = @port.PermissionRecord::make(
+    login_id,
+    perms,
+    roles,
+    super_admin,
+    @port.now_ms(),
+  )
+  self.store.apply(
+    @port.PutRecord(
+      key,
+      record.encode(),
+      self.config.key_expire_at(expire_at),
+    ),
+  )
+  record
 }
 
 ///|

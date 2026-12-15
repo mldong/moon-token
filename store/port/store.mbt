@@ -168,7 +168,8 @@ pub fn parse_cursor(text : String) -> (Int64, String)? {
 ///|
 /// 权限源端口：业务只供数，判定归库（`core/policy`）。
 ///
-/// `P:` 快照命中时复用；并发未命中可重复取数，业务改权限后须调用 `invalidate_grants`。
+/// `P:` 快照命中时复用；同一会话的并发未命中在应用层按 token 合并取数，
+/// 业务改权限后须调用 `invalidate_grants`。
 ///
 /// `extra` 是登录时随 `login(extra=...)` 写进会话的附加属性（appCode/ip/ua 这类供数要用、
 /// 又不该编进 login_id 的会话级属性——编 login_id 会污染按身份搜索的 API）。**没带属性时是空表，

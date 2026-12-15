@@ -55,7 +55,7 @@ moon add moonbitlang/moonback moonbitlang/async
 
 三个方法就是 [权限端口](permissions.md) 的全部：`get_permissions` / `get_roles` / `is_super_admin`。
 库拿到数之后按路由策略裁决；`P:` 授权快照命中时复用结果，未命中时取数并回填。
-同时未命中的并发请求可能重复取数，不保证一个时效窗口内只调用一轮供数端口。
+同一会话同时未命中的并发请求在进程内按 token 合并，一个时效窗口内只调用一轮供数端口。
 
 ```moonbit
 struct DocPerms {}
