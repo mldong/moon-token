@@ -1,0 +1,8 @@
+import {
+  "mldong/moon-token/app",
+  "mldong/moon-token/style",
+  "mldong/moon-token-store/port",
+  "mldong/moon-token-store-file/file" @file,
+  "moonbitlang/async",
+  "moonbitlang/async/fs" @fs,
+} for "test"

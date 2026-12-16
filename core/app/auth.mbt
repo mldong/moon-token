@@ -4,10 +4,10 @@
 /// token 一律显式传参（owner 10-01 拍 A 方案：core 保持零 web 依赖）。
 
 ///|
-/// 同一会话授权快照的并发取数闸：同 key 的并发 miss 在闸前排队，
-/// 队首取数并回填快照后其余任务重读命中，因此一个时效窗口内只问业务一轮。
-/// 引用计数归零即从表里摘掉，不在表里留下按 token 累积的空壳。
-priv struct GrantGate {
+/// 按键异步串行闸：同 key 的并发操作在闸前按 FIFO 排队；引用计数归零即摘表。
+/// 四张表共用同一形状：授权快照合并取数（grant_gates）、账号级状态机
+/// （account_gates）、令牌级读写改（token_gates）、封禁记录（ban_gates）。
+priv struct KeyGate {
   mu : @async.Mutex
   mut refs : Int
 }
@@ -15,14 +15,66 @@ priv struct GrantGate {
 ///|
 /// 闸表容器。可变集合挂在不可变绑定的可变字段上（与 store-redis 的闸表同款）。
 /// 为什么不放进 `TokenAuth`：它是 `pub(all)` 结构体，多一个字段（哪怕 `priv`）
-/// 接口文件（pkg.generated.mbti）就会多出 `// private fields` 一行；本修复保持公开面逐字不变。
+/// 接口文件（pkg.generated.mbti）就会多出 `// private fields` 一行；公开面必须逐字不变。
 /// 单线程协作调度下「查—插」之间没有挂起点，表操作本身不会互相抢。
-priv struct GrantGateTable {
-  rows : Map[String, GrantGate]
+priv struct KeyGateTable {
+  rows : Map[String, KeyGate]
 }
 
 ///|
-let grant_gates : GrantGateTable = { rows: Map([]) }
+let grant_gates : KeyGateTable = { rows: Map([]) }
+
+///|
+let account_gates : KeyGateTable = { rows: Map([]) }
+
+///|
+let token_gates : KeyGateTable = { rows: Map([]) }
+
+///|
+let ban_gates : KeyGateTable = { rows: Map([]) }
+
+///|
+/// 一次闸租约：`lease()` 立刻加引用计数，`wait()` 才排队拿锁，`release()` 放锁并减计数。
+/// 没拿到锁就被取消时 `acquired` 仍为假，只减计数不放锁；调用方一律 `defer lease.release()`。
+priv struct GateLease {
+  table : KeyGateTable
+  key : String
+  gate : KeyGate
+  mut acquired : Bool
+}
+
+///|
+fn KeyGateTable::lease(self : KeyGateTable, key : String) -> GateLease {
+  let gate = match self.rows.get(key) {
+    Some(gate) => {
+      gate.refs += 1
+      gate
+    }
+    None => {
+      let gate : KeyGate = { mu: @async.Mutex(), refs: 1 }
+      self.rows[key] = gate
+      gate
+    }
+  }
+  { table: self, key, gate, acquired: false }
+}
+
+///|
+async fn GateLease::wait(self : GateLease) -> Unit noraise {
+  self.gate.mu.acquire()
+  self.acquired = true
+}
+
+///|
+fn GateLease::release(self : GateLease) -> Unit {
+  if self.acquired {
+    self.gate.mu.release()
+  }
+  self.gate.refs -= 1
+  if self.gate.refs == 0 {
+    self.table.rows.remove(self.key) |> ignore
+  }
+}
 
 ///|
 pub(all) struct TokenAuth[S, P] {
@@ -88,6 +140,9 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::ban_of(
   login_id : String,
 ) -> @port.BanRecord? raise @port.TokenError {
   let key = self.keys.ban(login_id)
+  let lease = ban_gates.lease(key)
+  defer lease.release()
+  lease.wait()
   match self.store.get(key) {
     None => None
     Some(payload) =>
@@ -159,6 +214,55 @@ async fn[S : @port.TokenStore, P] TokenAuth::issue(
 }
 
 ///|
+/// Shared 策略复用尝试：持令牌闸重读会话，仍有效则刷新登录序并更新属性。
+/// 返回 `None` 表示原会话已失效/缺失，由调用方摘族后重算计划。
+async fn[S : @port.TokenStore, P] TokenAuth::try_reuse_shared(
+  self : TokenAuth[S, P],
+  login_id : String,
+  existing : String,
+  now : Int64,
+  extra : Map[String, String]?,
+) -> LoginResult? raise @port.TokenError {
+  let tkey = self.keys.token(existing)
+  let lease = token_gates.lease(tkey)
+  defer lease.release()
+  lease.wait()
+  match self.read_session(existing) {
+    Some(session) =>
+      if @policy.classify_access(session.status(), session.expire_at(), now)
+        is None {
+        self.store.apply(@port.RefreshLogin(login_id, existing, now))
+        match extra {
+          Some(m) => {
+            for k, v in m {
+              session.set_extra(k, Some(v))
+            }
+            self.store.set(
+              self.keys.token(existing),
+              session.payload(),
+              self.config.key_expire_at(session.expire_at()),
+            )
+          }
+          None => ()
+        }
+        Some(
+          LoginResult::make(
+            existing,
+            login_id,
+            session.device().id,
+            session.expire_at(),
+            session.refresh_token(),
+            true,
+          ),
+        )
+      } else {
+        None
+      }
+    None => None
+  }
+}
+
+///|
 pub async fn[S : @port.TokenStore, P] TokenAuth::login(
   self : TokenAuth[S, P],
   login_id : String,
@@ -170,6 +274,10 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::login(
     // 主键缺失是调用方写错了，必须响亮报错，不能拿空串当身份落库
     raise @port.InvalidInput("login_id must not be empty")
   }
+  let account_key = self.keys.family(login_id)
+  let account_lease = account_gates.lease(account_key)
+  defer account_lease.release()
+  account_lease.wait()
   match self.ban_of(login_id) {
     None => ()
     Some(ban) => raise @port.Disabled(ban.reason, ban.until)
@@ -185,90 +293,67 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::login(
     now,
     self.config.max_sessions,
   )
-  let mut shared_session : @domain.TokenSession? = None
-  while true {
+  for ;; {
     match plan.action {
       @policy.IssueNew => break
       @policy.Reuse(existing) => {
-        match self.read_session(existing) {
-          Some(session) =>
-            if @policy.classify_access(session.status(), session.expire_at(), now)
-              is None {
-              shared_session = Some(session)
-              break
-            }
-          None => ()
+        match self.try_reuse_shared(login_id, existing, now, extra) {
+          Some(result) => return result
+          None => {
+            fam.remove_members([existing]) |> ignore
+            self.store.apply(@port.ForgetTokens(login_id, [existing]))
+            plan = @policy.decide_concurrent(
+              self.config.concurrent,
+              fam,
+              dev,
+              now,
+              self.config.max_sessions,
+            )
+          }
         }
-        fam.remove_members([existing]) |> ignore
-        self.store.apply(@port.ForgetTokens(login_id, [existing]))
-        plan = @policy.decide_concurrent(
-          self.config.concurrent, fam, dev, now, self.config.max_sessions,
-        )
       }
     }
   }
-  match plan.action {
-    @policy.IssueNew => {
-      // Supersede 策略：先把既有 token 落成"被顶"墓碑，再签新的
-      if !plan.supersede_tokens.is_empty() {
-        let deadline = @policy.kick_deadline(now, self.config.kick_grace_ms())
-        self.clear_refresh(plan.supersede_tokens)
-        self.store.apply(
-          @port.MarkStatus(plan.supersede_tokens, @port.Superseded, deadline),
-        )
-        for old in plan.supersede_tokens {
-          self.events.fire(
-            @event.TokenEvent::make(
-              @event.Superseded,
-              login_id,
-              dev.id,
-              old,
-              now,
-            ),
-          )
-        }
-      }
-      let result = self.issue(login_id, dev, use_remember, extra)
+  // 走到这里 plan.action 必是 IssueNew；账号级闸把同账号的读-判-写串成一条线
+  let supersede_leases : Array[GateLease] = []
+  defer {
+    for lease in supersede_leases {
+      lease.release()
+    }
+  }
+  if !plan.supersede_tokens.is_empty() {
+    self.wait_token_leases(plan.supersede_tokens, supersede_leases)
+    let deadline = @policy.kick_deadline(now, self.config.kick_grace_ms())
+    self.clear_refresh(plan.supersede_tokens)
+    self.store.apply(
+      @port.MarkStatus(plan.supersede_tokens, @port.Superseded, deadline),
+    )
+    for old in plan.supersede_tokens {
       self.events.fire(
         @event.TokenEvent::make(
-          @event.LoggedIn,
+          @event.Superseded,
           login_id,
           dev.id,
-          result.token,
+          old,
           now,
         ),
       )
-      if !plan.evict_tokens.is_empty() {
-        self.evict_overflow(login_id, plan.evict_tokens, now)
-      }
-      result
-    }
-    @policy.Reuse(existing) => {
-      let session = shared_session.unwrap()
-      self.store.apply(@port.RefreshLogin(login_id, existing, now))
-      match extra {
-        Some(m) => {
-          for k, v in m {
-            session.set_extra(k, Some(v))
-          }
-          self.store.set(
-            self.keys.token(existing),
-            session.payload(),
-            self.config.key_expire_at(session.expire_at()),
-          )
-        }
-        None => ()
-      }
-      LoginResult::make(
-        existing,
-        login_id,
-        session.device().id,
-        session.expire_at(),
-        session.refresh_token(),
-        true,
-      )
     }
   }
+  let result = self.issue(login_id, dev, use_remember, extra)
+  self.events.fire(
+    @event.TokenEvent::make(
+      @event.LoggedIn,
+      login_id,
+      dev.id,
+      result.token,
+      now,
+    ),
+  )
+  if !plan.evict_tokens.is_empty() {
+    self.evict_overflow(login_id, plan.evict_tokens, now)
+  }
+  result
 }
 
 ///|
@@ -283,6 +368,10 @@ async fn[S : @port.TokenStore, P] TokenAuth::verify(
   if token.trim().is_empty() {
     raise @port.NotLogin(@port.AbsentToken)
   }
+  let token_key = self.keys.token(token)
+  let lease = token_gates.lease(token_key)
+  defer lease.release()
+  lease.wait()
   let session = match self.read_session(token) {
     None => raise @port.NotLogin(@port.UnknownToken)
     Some(s) => s
@@ -378,6 +467,21 @@ fn targets_of(fam : @domain.AccountFamily, device : String) -> Array[String] {
 }
 
 ///|
+/// 取一批令牌的租约（按传入顺序逐个拿锁）。调用方先建空数组并挂 `defer` 释放，
+/// 再传进来：排队途中被取消时，已拿到的租约也会跟着释放；令牌集合须去重。
+async fn[S, P] TokenAuth::wait_token_leases(
+  self : TokenAuth[S, P],
+  tokens : Array[String],
+  leases : Array[GateLease],
+) -> Unit noraise {
+  for token in tokens {
+    let lease = token_gates.lease(self.keys.token(token))
+    leases.push(lease)
+    lease.wait()
+  }
+}
+
+///|
 /// 墓碑族操作：踢人/顶人共用，只换状态与事件类型
 async fn[S : @port.TokenStore, P] TokenAuth::mark_tokens(
   self : TokenAuth[S, P],
@@ -413,6 +517,13 @@ async fn[S : @port.TokenStore, P] TokenAuth::evict_overflow(
   tokens : Array[String],
   now : Int64,
 ) -> Unit raise @port.TokenError {
+  let leases : Array[GateLease] = []
+  defer {
+    for lease in leases {
+      lease.release()
+    }
+  }
+  self.wait_token_leases(tokens, leases)
   let refresh_keys : Array[String] = []
   for old in tokens {
     match self.read_session(old) {
@@ -461,11 +572,15 @@ async fn[S : @port.TokenStore, P] TokenAuth::evict_overflow(
 }
 
 ///|
-/// 注销漏斗（单一出口）：T 键删 + 反查族摘除 + 绑定的 refresh 一并失效，不留孤儿键
-pub async fn[S : @port.TokenStore, P] TokenAuth::logout(
+/// 注销漏斗的锁定实现（调用方已持账号级闸）：再持令牌闸重读会话，
+/// 已经不在就静默返回（并发注销/撤销同一枚只发一次事件）。
+async fn[S : @port.TokenStore, P] TokenAuth::logout_locked(
   self : TokenAuth[S, P],
   token : String,
 ) -> Unit raise @port.TokenError {
+  let lease = token_gates.lease(self.keys.token(token))
+  defer lease.release()
+  lease.wait()
   match self.read_session(token) {
     None => ()
     Some(session) => {
@@ -491,15 +606,38 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::logout(
 }
 
 ///|
+/// 注销漏斗（单一出口）：T 键删 + 反查族摘除 + 绑定的 refresh 一并失效，不留孤儿键
+pub async fn[S : @port.TokenStore, P] TokenAuth::logout(
+  self : TokenAuth[S, P],
+  token : String,
+) -> Unit raise @port.TokenError {
+  match self.read_session(token) {
+    None => ()
+    Some(pre) => {
+      let login_id = pre.login_id()
+      let account_key = self.keys.family(login_id)
+      let account_lease = account_gates.lease(account_key)
+      defer account_lease.release()
+      account_lease.wait()
+      self.logout_locked(token)
+    }
+  }
+}
+
+///|
 pub async fn[S : @port.TokenStore, P] TokenAuth::logout_by_id(
   self : TokenAuth[S, P],
   login_id : String,
   device? : String = "",
 ) -> Int raise @port.TokenError {
+  let account_key = self.keys.family(login_id)
+  let account_lease = account_gates.lease(account_key)
+  defer account_lease.release()
+  account_lease.wait()
   let fam = self.load_family(login_id)
   let targets = targets_of(fam, device)
   for token in targets {
-    self.logout(token)
+    self.logout_locked(token)
   }
   targets.length()
 }
@@ -510,14 +648,21 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::kickout(
   login_id : String,
   device? : String = "",
 ) -> Int raise @port.TokenError {
+  let account_key = self.keys.family(login_id)
+  let account_lease = account_gates.lease(account_key)
+  defer account_lease.release()
+  account_lease.wait()
   let fam = self.load_family(login_id)
-  self.clear_grants(targets_of(fam, device))
-  self.mark_tokens(
-    login_id,
-    targets_of(fam, device),
-    @port.Kicked,
-    @event.Kicked,
-  )
+  let targets = targets_of(fam, device)
+  let leases : Array[GateLease] = []
+  defer {
+    for lease in leases {
+      lease.release()
+    }
+  }
+  self.wait_token_leases(targets, leases)
+  self.clear_grants(targets)
+  self.mark_tokens(login_id, targets, @port.Kicked, @event.Kicked)
 }
 
 ///|
@@ -533,37 +678,51 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::kickout_token(
 ) -> Int raise @port.TokenError {
   match self.read_session(token) {
     None => 0
-    Some(session) =>
-      if !session.status().same(@port.Active) {
-        // 已是墓碑：不重发事件，也不把保留窗再往后搬一次
-        0
-      } else {
-        let login_id = session.login_id()
-        let refresh = session.refresh_token()
-        let now = @port.now_ms()
-        self.clear_grants([token])
-        self.store.apply(
-          @port.MarkStatus(
-            [token],
-            @port.Kicked,
-            @policy.kick_deadline(now, self.config.kick_grace_ms()),
-          ),
-        )
-        self.store.apply(@port.ForgetTokens(login_id, [token]))
-        if !refresh.is_empty() {
-          self.store.apply(@port.RemoveKeys([self.keys.refresh(refresh)]))
-        }
-        self.events.fire(
-          @event.TokenEvent::make(
-            @event.Kicked,
-            login_id,
-            session.device().id,
-            token,
-            now,
-          ),
-        )
-        1
+    Some(pre) => {
+      let login_id = pre.login_id()
+      let account_key = self.keys.family(login_id)
+      let account_lease = account_gates.lease(account_key)
+      defer account_lease.release()
+      account_lease.wait()
+      let token_lease = token_gates.lease(self.keys.token(token))
+      defer token_lease.release()
+      token_lease.wait()
+      match self.read_session(token) {
+        None => 0
+        Some(session) =>
+          if !session.status().same(@port.Active) {
+            // 已是墓碑：不重发事件，也不把保留窗再往后搬一次
+            0
+          } else {
+            let refresh = session.refresh_token()
+            let now = @port.now_ms()
+            self.clear_grants([token])
+            self.store.apply(
+              @port.MarkStatus(
+                [token],
+                @port.Kicked,
+                @policy.kick_deadline(now, self.config.kick_grace_ms()),
+              ),
+            )
+            self.store.apply(@port.ForgetTokens(login_id, [token]))
+            if !refresh.is_empty() {
+              self.store.apply(
+                @port.RemoveKeys([self.keys.refresh(refresh)]),
+              )
+            }
+            self.events.fire(
+              @event.TokenEvent::make(
+                @event.Kicked,
+                login_id,
+                session.device().id,
+                token,
+                now,
+              ),
+            )
+            1
+          }
       }
+    }
   }
 }
 
@@ -573,14 +732,21 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::supersede(
   login_id : String,
   device? : String = "",
 ) -> Int raise @port.TokenError {
+  let account_key = self.keys.family(login_id)
+  let account_lease = account_gates.lease(account_key)
+  defer account_lease.release()
+  account_lease.wait()
   let fam = self.load_family(login_id)
-  self.clear_grants(targets_of(fam, device))
-  self.mark_tokens(
-    login_id,
-    targets_of(fam, device),
-    @port.Superseded,
-    @event.Superseded,
-  )
+  let targets = targets_of(fam, device)
+  let leases : Array[GateLease] = []
+  defer {
+    for lease in leases {
+      lease.release()
+    }
+  }
+  self.wait_token_leases(targets, leases)
+  self.clear_grants(targets)
+  self.mark_tokens(login_id, targets, @port.Superseded, @event.Superseded)
 }
 
 ///|
@@ -591,13 +757,21 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::disable(
   reason? : String = "",
   operator? : String = "",
 ) -> Unit raise @port.TokenError {
+  let account_key = self.keys.family(login_id)
+  let account_lease = account_gates.lease(account_key)
+  defer account_lease.release()
+  account_lease.wait()
+  let ban_key = self.keys.ban(login_id)
+  let ban_lease = ban_gates.lease(ban_key)
+  defer ban_lease.release()
+  ban_lease.wait()
   let now = @port.now_ms()
   let until = @policy.expire_at_of(now, duration.to_millis())
   let text = reason
   let who = operator
   self.store.apply(
     @port.PutRecord(
-      self.keys.ban(login_id),
+      ban_key,
       @port.BanRecord::make(until, text, who, now).encode(),
       until,
     ),
@@ -615,7 +789,15 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::undo_disable(
   self : TokenAuth[S, P],
   login_id : String,
 ) -> Unit raise @port.TokenError {
-  self.store.apply(@port.RemoveKeys([self.keys.ban(login_id)]))
+  let account_key = self.keys.family(login_id)
+  let account_lease = account_gates.lease(account_key)
+  defer account_lease.release()
+  account_lease.wait()
+  let ban_key = self.keys.ban(login_id)
+  let ban_lease = ban_gates.lease(ban_key)
+  defer ban_lease.release()
+  ban_lease.wait()
+  self.store.apply(@port.RemoveKeys([ban_key]))
   self.events.fire(
     @event.TokenEvent::make(@event.Enabled, login_id, "", "", @port.now_ms()),
   )
@@ -739,38 +921,26 @@ async fn[S : @port.TokenStore, P] TokenAuth::clear_refresh(
 
 ///|
 /// 删授权快照：键按 token，所以"会话终结 ⇒ 快照作废"落在同一条键上，不需要猜设备、也不用扫前缀。
+/// 与 `load_grants` 共用同一张按键闸：在途取数先回填、失效动作等它放闸后再删，
+/// 避免"失效已清空、在途请求又把旧快照写回来"的时序。
+async fn[S : @port.TokenStore, P] TokenAuth::clear_grant_one(
+  self : TokenAuth[S, P],
+  token : String,
+) -> Unit raise @port.TokenError {
+  let key = self.keys.grants(token)
+  let lease = grant_gates.lease(key)
+  defer lease.release()
+  lease.wait()
+  self.store.del([key])
+}
+
+///|
 async fn[S : @port.TokenStore, P] TokenAuth::clear_grants(
   self : TokenAuth[S, P],
   tokens : Array[String],
 ) -> Unit raise @port.TokenError {
-  if !tokens.is_empty() {
-    self.store.del(tokens.map((t : String) => self.keys.grants(t)))
-  }
-}
-
-///|
-/// 取该快照键的串行闸：已有则引用计数 +1，没有则新建。
-/// 这段只在 await 之外执行（单事件循环下相当于原子），所以不会出现两个队首；
-/// 计数包含正在等闸的任务，离开时减到 0 才摘表，避免并发收尾时误删新闸。
-fn grant_gate_of(key : String) -> GrantGate {
-  match grant_gates.rows.get(key) {
-    Some(gate) => {
-      gate.refs += 1
-      gate
-    }
-    None => {
-      let gate : GrantGate = { mu: @async.Mutex(), refs: 1 }
-      grant_gates.rows[key] = gate
-      gate
-    }
-  }
-}
-
-///|
-fn release_grant_gate(key : String, gate : GrantGate) -> Unit {
-  gate.refs -= 1
-  if gate.refs == 0 {
-    grant_gates.rows.remove(key) |> ignore
+  for token in tokens {
+    self.clear_grant_one(token)
   }
 }
 
@@ -804,10 +974,9 @@ async fn[S : @port.TokenStore, P : @port.PermissionProvider] TokenAuth::load_gra
     Some(record) => return record
     None => ()
   }
-  let gate = grant_gate_of(key)
-  defer release_grant_gate(key, gate)
-  gate.mu.acquire()
-  defer gate.mu.release()
+  let lease = grant_gates.lease(key)
+  defer lease.release()
+  lease.wait()
   // 等闸期间可能已经有人回填；重读命中就直接复用，不再问业务。
   match self.cached_grants(key) {
     Some(record) => return record
@@ -914,6 +1083,10 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::invalidate_grants(
   login_id : String,
   device? : String = "",
 ) -> Int raise @port.TokenError {
+  let account_key = self.keys.family(login_id)
+  let account_lease = account_gates.lease(account_key)
+  defer account_lease.release()
+  account_lease.wait()
   let fam = self.load_family(login_id)
   let targets = targets_of(fam, device)
   self.clear_grants(targets)
@@ -1010,6 +1183,10 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::update_account_session(
   if key.is_empty() {
     raise @port.InvalidInput("session attribute key must not be empty")
   }
+  let account_key = self.keys.family(login_id)
+  let account_lease = account_gates.lease(account_key)
+  defer account_lease.release()
+  account_lease.wait()
   let record = match self.get_account_session(login_id) {
     None => @port.AccountSessionRecord::make(login_id)
     Some(r) => r
@@ -1058,16 +1235,29 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::update_token_session(
 ) -> Unit raise @port.TokenError {
   match self.read_session(token) {
     None => raise @port.NotLogin(@port.UnknownToken)
-    Some(session) => {
-      if key.is_empty() {
-        raise @port.InvalidInput("session attribute key must not be empty")
+    Some(pre) => {
+      let login_id = pre.login_id()
+      let account_key = self.keys.family(login_id)
+      let account_lease = account_gates.lease(account_key)
+      defer account_lease.release()
+      account_lease.wait()
+      let token_lease = token_gates.lease(self.keys.token(token))
+      defer token_lease.release()
+      token_lease.wait()
+      match self.read_session(token) {
+        None => raise @port.NotLogin(@port.UnknownToken)
+        Some(session) => {
+          if key.is_empty() {
+            raise @port.InvalidInput("session attribute key must not be empty")
+          }
+          session.set_extra(key, value)
+          self.store.set(
+            self.keys.token(token),
+            session.payload(),
+            self.config.key_expire_at(session.expire_at()),
+          )
+        }
       }
-      session.set_extra(key, value)
-      self.store.set(
-        self.keys.token(token),
-        session.payload(),
-        self.config.key_expire_at(session.expire_at()),
-      )
     }
   }
 }
@@ -1083,7 +1273,27 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::rotate(
   if refresh_token.trim().is_empty() {
     raise @port.NotLogin(@port.RefreshInvalid)
   }
-  let binding = match self.store.get_and_del(self.keys.refresh(refresh_token)) {
+  let refresh_key = self.keys.refresh(refresh_token)
+  // 先读一次绑定只为拿到 login_id 取账号级闸；真正的消费仍靠 get_and_del 原子取删，
+  // 重放防护不依赖这次读。闸拿在手上期间，注销/踢人/登录都不能把家族状态改一半。
+  let pre_binding = match self.store.get(refresh_key) {
+    None => raise @port.NotLogin(@port.RefreshInvalid)
+    Some(payload) =>
+      match @port.RefreshRecord::decode(payload) {
+        None => raise @port.NotLogin(@port.RefreshInvalid)
+        Some(record) => record
+      }
+  }
+  let account_key = self.keys.family(pre_binding.login_id)
+  let account_lease = account_gates.lease(account_key)
+  defer account_lease.release()
+  account_lease.wait()
+  let token_lease = token_gates.lease(
+    self.keys.token(pre_binding.access_token),
+  )
+  defer token_lease.release()
+  token_lease.wait()
+  let binding = match self.store.get_and_del(refresh_key) {
     None => raise @port.NotLogin(@port.RefreshInvalid)
     Some(payload) =>
       match @port.RefreshRecord::decode(payload) {

@@ -82,8 +82,8 @@ TTL 公式：`max(成员 e)`；族空 ⇒ 删键。
 今天 `e` 恰好与 `lt` 同序（`e = 登录时刻 + timeout`，且 timeout 全局一个值），所以理论上可以不加 `lt`
 只排 `e`。不加会踩两个坑，所以定成加：
 
-1. **载体不保证有序**。内存版是数组（追加序免费）；SQL 侧成员表没有天然行序；Redis 侧按 §6.1 映射成
-   HASH，字段无序 ⇒ 只有显式存 `lt`，三个后端才能对"谁最老"给出同一个答案（对齐不变量 6）。
+1. **载体不保证有序**。内存版是数组（追加序免费）；SQL 侧成员表没有天然行序；Redis 侧虽是整块线格式数组，
+   也不把载体顺序当契约 ⇒ 只有显式存 `lt`，三个后端才能对"谁最老"给出同一个答案（对齐不变量 6）。
 2. **`e` 与登录序的等价是脆弱的**。一旦允许按次或按设备覆盖时长，`e` 升序就不再等于登录先后，
    淘汰会静默变成"短时效的先死"——一个和上限毫无关系的判据。
 
@@ -105,8 +105,9 @@ TTL 公式：`now + refresh_timeout`。读取方式是**原子取删**（`get_an
 |---|---|---|
 | login_id | `login` | **PK** |
 | attrs | `attrs` | Map\<String,String\> |
+| version | `ver` | Int64 乐观锁：只随属性写入递增（§8.1 已落地） |
 
-TTL 公式：现版跟"族 max_expire"，族空时退化成**永不过期**——这是个泄漏，§8 要修。
+TTL 公式：`max(族 max_expire(), 写时刻 + refresh_timeout)`——族清空后仍有 `refresh_timeout` 下限，不会退化成永不过期（§8.1，A27 钉住 31 天后读不到）。
 
 ### `D` 封禁 — 键 `{realm}:D:{login_id}`
 
@@ -114,6 +115,8 @@ TTL 公式：现版跟"族 max_expire"，族空时退化成**永不过期**—�
 |---|---|---|
 | until | `until` | 到期时刻 |
 | reason | `reason` | 原因文本（会原样出现在错误消息里） |
+| operator | `op` | 操作人；空串＝未记录（§8.2） |
+| created_at | `at` | 封禁创建时刻（ms）；0＝未记录（§8.2） |
 
 TTL 公式：`until`；读路径判过期即回收（无后台任务）。
 
@@ -127,7 +130,7 @@ TTL 公式：`until`；读路径判过期即回收（无后台任务）。
 | super_admin | `sa` | `1`/`0`；权限中间件据此跳过权限/角色校验 |
 | built_at | `at` | 拼这份快照的时刻（ms），只给排障看"缓存了多久" |
 
-TTL 公式：`expire_at + kick_grace`（与 `T` 同一个 `key_expire_at`，口径就是"跟会话同寿"）。
+TTL 公式：`expire_at + kick_grace`（与 `T` 同一个 `key_expire_at`；这里的 `expire_at` 是**建快照时**的会话到期点，滑动续期不搬它）。
 
 **它是派生缓存，不是权威**：命中与否只决定"要不要问业务"，绝不决定"放不放行"。
 解不出来按 miss 重问；键按 token 走，所以会话一死快照同键一起没，不会留下还能判东西的孤儿。
@@ -217,11 +220,11 @@ Redis 侧 `T:` 键的 TTL 必须设到 `expire_at + kick_grace`，否则墓碑�
 
 ```text
 {realm}:T:{token}    STRING(线格式 v=1，见 docs/storage-port.md)   PEXPIREAT = expire_at + kick_grace
-{realm}:A:{login_id} HASH  field=token → {d,e,lt}，另置 _ver 字段   TTL = max(e)
+{realm}:A:{login_id} STRING(整条 FamilyRecord 线格式)              CAS EVAL 比对旧值后 SET，TTL = max(e)
 {realm}:R:{refresh}  STRING                        PEXPIREAT = now + refresh_timeout
                                                       读＝GETDEL（或 Lua 原子取删）
-{realm}:S:{login_id} HASH  attrs + _ver             TTL = 见 §8（当前公式会泄漏）
-{realm}:D:{login_id} STRING                         TTL = until
+{realm}:S:{login_id} STRING(线格式 v=1：login/ver/attrs) PEXPIREAT = max(族 max(e), 写时刻 + refresh_timeout)
+{realm}:D:{login_id} STRING(线格式 v=1：until/reason/op/at)  TTL = until
 {realm}:P:{token}    STRING(线格式 v=1)             PEXPIREAT = expire_at + kick_grace
 {realm}:Z            ZSET   member=token, score=lt   无 TTL（靠 sweep 剔死成员）
 ```
@@ -241,8 +244,8 @@ Redis 侧 `T:` 键的 TTL 必须设到 `expire_at + kick_grace`，否则墓碑�
 或已判过期 ⇒ `ZREM`。索引落后于事实期间，`list_sessions` 取到的 token 会在 `get_many` 那一轮被丢弃，
 所以分页可能出现"这页少几条"，不会返回错数据。
 
-要点：族的 `expire_at` 与 `version` 落在 hash 字段上，`HSET` 天然原子；
-`apply` 的多步写用 Lua 或 `MULTI/EXEC` 包；`sweep` 用 `SCAN` + 惰性判过期兜底（Redis 的 TTL 已经做了大半）。
+要点：族整块走线格式 STRING，改族用 `EVAL` 做整块 CAS（预期为不存在或等于旧串才写，失败重读重试）；
+`apply` 的多步写按变体幂等执行（族 CAS + 索引/会话各键），`sweep` 用 `SCAN` + 惰性判过期兜底（Redis 的 TTL 已经做了大半）。
 
 三条后端必须守的：
 
@@ -282,6 +285,7 @@ CREATE TABLE account_family (
 CREATE TABLE account_family_member (
   realm VARCHAR(32) NOT NULL, login_id VARCHAR(64) NOT NULL,
   token VARCHAR(64) NOT NULL, device VARCHAR(32) NOT NULL,
+  login_time BIGINT NOT NULL,            -- §8.6 FIFO 淘汰排序键
   PRIMARY KEY (realm, login_id, token),
   KEY idx_token (realm, token)
 );
@@ -303,6 +307,7 @@ CREATE TABLE account_session (
 CREATE TABLE account_ban (
   realm VARCHAR(32) NOT NULL, login_id VARCHAR(64) NOT NULL,
   until_ms BIGINT NOT NULL, reason VARCHAR(255) NOT NULL,
+  operator VARCHAR(64) NOT NULL, created_at BIGINT NOT NULL,  -- §8.2 审计字段
   PRIMARY KEY (realm, login_id), KEY idx_until (until_ms)
 );
 ```
@@ -389,7 +394,7 @@ SQL 侧**不需要**Redis 那个 `Z` 结构：`token_session` 本身就是全量
 | 8.3 | `sweep` 做族↔会话一致性收敛：成员 `e` 与 `T.expire_at` 不一致以 `T` 为准修，`T` 没了就摘成员 | §4.1 的"派生缓存"定位要有兑现机制，否则它就是个说法 | **done**（修正 `e` 不推版本，只有增删推） |
 | 8.4 | 键位字母 `X:` / `E:` / `Z` 写进 `KeySpace` 预留注释 + 后端实现验收清单 | 预留与验收项不写下来，第一个后端就会漏 | **done**（注释在 `patch.mbt`，清单进 `docs/storage-port.md`） |
 | 8.5 | ~~`T` 加 `ip` / `ua` 两列~~ **撤销**（§7.9 改判：属业务口，走 `extra`） | — | 零改动（从未实现） |
-| 8.6 | `A.members[]` 加 `lt`（登录时刻） | 淘汰按登录时刻定序，而 Redis HASH 与 SQL 成员表都不保序 | **done**（A24 含"旧串缺 `lt` 解出 0"的兼容断言） |
+| 8.6 | `A.members[]` 加 `lt`（登录时刻） | 淘汰按登录时刻定序，SQL 成员表不保序且载体顺序不作契约 | **done**（A24 含"旧串缺 `lt` 解出 0"的兼容断言） |
 | 8.7 | `TokenConfig` 加 `max_sessions`（默认 12，`-1` 不限）与 `overflow_exit`（默认 `Logout`）；`decide_concurrent` 增"超限按 `lt` 升序剔最老"分支；新增 `FamilyPatch::ForgetTokens` 让 Kick/Supersede 档"留墓碑但摘成员" | 没有上限，脚本刷登录会让族无限增长；不摘成员则保留窗内的墓碑会被下次登录重数进上限 | **done**（D11–D13 纯函数 + A21–A23 三档端到端） |
 | 8.8 | 端口加 `list_sessions(filter, cursor, limit)` 与 `get_many(keys)`；应用层开 `list_online` / `load_online`；内存版遍历自有表，Redis 版走 §6.1 的 `Z`，SQL 版走 `(realm, login_time)` 索引 | §7.14：mldong 的在线用户功能要能把人查出来，旧的六法一个账号都不认识 | **done**（A25–A26；**实现方破坏性变更**：trait 多两法） |
 | 8.9 | `sweep` 与 §4.2 的冲突：内存版 `T:` 键原先按 `expire_at` 存 TTL，一次显式 `sweep` 会把"刚过时效、本该报 `SessionExpired`"的活会话连键删掉，对端读成 `UnknownToken` | 惰性读路径有特例兜着，所以只有跑 `sweep` 的服务会踩——最难查的那种 | **done**（`TokenConfig::key_expire_at` 在三个 `T:` 写点统一加保留窗；A29 钉住） |
@@ -405,6 +410,7 @@ SQL 侧**不需要**Redis 那个 `Z` 结构：`token_session` 本身就是全量
 | 8.19 | `store-redis` 的 `ask()` 把「写命令 + 读应答」整段压在一条 `@async.Mutex` 上；读帧失败改成「关连接 + 重连 + 重放一次」（`get_and_del` 那条 `EVAL` 不重放，直接上抛） | 全进程共用一条 `oboard/redis` 连接、写读之间没有闸：并发请求各自读到对方的 RESP 帧（`PEXPIREAT` 读成别的帧 ⇒ `cannot set expiry`；`GET` 读到别人的 `$-1` ⇒ 在线会话判成 `UnknownToken`），最坏两个读者同挂一个 fd，命中异步运行时的 `wait_read` 断言整进程 abort，而且错位后不自愈、只能重启。闸与重建所需的连接状态**不收进结构体字段**：结构体是 `pub(all)` 的，多一个字段（哪怕 `priv`）mbti 就多出 `// private fields` 一行，公开面逐字不变就破了 | **done**（RS9 8 路并发登录 + RS10 8×25 并发 GET；把闸拿掉两条都让测试进程 abort，装回去全绿；门禁条数 136→138。**后端内部修复，公开面逐字未变**） |
 | 8.20 | issue #2 复盘四处收口：`framing_error_of` 递归认数组元素里的帧错；`close()` 置 `closed` 标志（幂等、不重连）；`replayable()` 黑名单改白名单；两条隐含前提写进注释（闸表身份判据依赖 struct 共享引用；`framing_fault` 词表钉 `oboard/redis` 0.2.3） | 复盘发现三条残留假象：①`read_array` 逐元素 push `read_value()`，元素坏掉时顶层是 `Array([… Error …])`，只认顶层 `Error` 会让 `MGET`/`SCAN` 一档重新退化成"值缺失"；②`close()` 只摘行 + 关 fd，在途请求醒来会 `recover→dial` 重建一条没人关的连接，下一路 `ask` 又新建新 Mutex ⇒ 同一 client 两个读者；③黑名单式 `replayable` 会让将来新增的 `INCR` 之类静默获得重放权 | **done**（W1 去递归必红、W2 回黑名单必红（两次 exit=2）；RS11 钉 close 语义；门禁条数 138→141。公开面 mbti 无 diff） |
 | 8.21 | 授权快照并发取数在应用层按 `P:{token}` 键做在途合并（包级闸表 + 引用计数，同会话并发 miss 只有队首问供数端口一轮，其余等回填后重读命中） | 官方驳回原因实测打出来的缺陷：同一会话首次并发请求各自未命中 `P:`，供数端口被调用多轮，违背"每窗口最多取数一次"的申报保证。闸表不放进 `TokenAuth`（`pub(all)` 结构体多字段会让 mbti 多出 `// private fields`），保持公开面逐字不变；单线程协作调度下查—插无挂起点 | **done**（A59 首次并发与作废后新窗口并发各钉 8 路只问 3 次；A60 钉快照到期后串行重新取一轮；门禁条数 141→143） |
+| 8.22 | 应用层扩展四张包级按键闸（`account_gates` / `token_gates` / `ban_gates`，与 `grant_gates` 共用 `KeyGate`/`GateLease`）：同账号的登录/批量注销/踢/顶/封禁/账号属性、同令牌的鉴权续期/注销/按枚踢/轮转/令牌属性、封禁读写分别串行；`clear_grants` 也走快照闸 | 十一月拒收后的并发复测又打出四类真实缺陷：慢存储下 8 路并发 `Shared` 首登签出 8 枚 token、并发 `Supersede` 留 8 枚活会话、`max_sessions=3` 被冲到 8 枚；并发注销/按枚踢重复发事件；续期/轮转/属性写与注销交错能把已注销会话写回复活。闸表仍不进 `TokenAuth`（公开 mbti 逐字不变），跨进程仍以存储 CAS/单实例为界 | **done**（C1–C13 + FS15 + INT1；8.21 加的 `clear_grants` 闸一并堵住 C10 在途取数回填覆盖作废；门禁条数 143→158） |
 **发版那一轮要一起做的三条"假绿窗口"——已随 0.1.1 闭掉**（0.1.1 上 mooncakes 之后，
 `docs-check.sh` 的 `moon add` 自动解析到新代次，旧形状当场变红，正是预期的行为）：
 

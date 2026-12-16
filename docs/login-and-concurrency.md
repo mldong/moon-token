@@ -48,6 +48,10 @@ pub extend P with @port.PermissionProvider::{
 | `Supersede` | 先把该账号既有 token 全部落成"被顶"墓碑，再签新的 | 单账号只许一处登录（考试、支付、政企） |
 | `Shared` | **同设备**返回同一枚（`reused=true`，不新签）；换设备才另签 | 同端重复打开不该攒会话；配合反查族天然去重 |
 
+并发调用同一实例时，同账号的登录/批量注销/踢/顶/封禁与同令牌的鉴权续期/注销/轮转/属性写
+按 key 在应用层串行：并发 `Shared` 首次登录只会签出一枚，并发 `Supersede` 最终只留一枚活会话，
+并发登录也不会冲破 `max_sessions`；跨进程多实例共享 Redis 时族更新有 CAS，但策略级串行仍以单实例为界（见 `SCOPE.md`）。
+
 ```moonbit
 fn auth_with(concurrent : @port.ConcurrentPolicy) -> @app.TokenAuth[@mem.MemoryStore, P] {
   let cfg = @app.TokenConfig::default()

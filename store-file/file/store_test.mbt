@@ -372,3 +372,55 @@ async test "FS14 8 个并发登录不同账号：各写各键同样零错误" {
   let b = @file.FileStore::open("user", dir)
   assert_eq(b.persisted_size(), 16)
 }
+
+///|
+/// FS15：8 路混合写/删/族补丁并发（同一批账号热点族键 + 组内删键），
+/// 判据是 0 错误、重开后内存态与盘面一致（活键在、删键不复活、无 .tmp 残骸）。
+async test "FS15 混合写删并发：零错误、重开后活键在删键不复活" {
+  let dir = @fs.tmpdir(prefix="mt-fs15.")
+  defer @fs.rmdir(dir, recursive=true)
+  let store = @file.FileStore::open("user", dir)
+  let errors : Array[String] = []
+  @async.with_task_group() <| group => {
+    for i in 0..<8 {
+      group.spawn_bg() <| () => {
+        let tok = "tok\{i}"
+        let user = "u\{i % 3}"
+        try {
+          store.set("user:T:\{tok}", session_payload(user, FAR), FAR)
+          store.apply(
+            @port.AddToken(
+              user,
+              @port.Device::of("pc"),
+              tok,
+              FAR,
+              1_000_000L + i.to_int64(),
+            ),
+          )
+          if i % 2 == 0 {
+            store.del(["user:T:\{tok}"])
+            store.apply(@port.RemoveTokens(user, [tok]))
+          }
+        } catch {
+          err => errors.push(err.message())
+        }
+      }
+    }
+  }
+  assert_eq(errors, [])
+  let b = @file.FileStore::open("user", dir)
+  for i in 0..<8 {
+    let tok = "tok\{i}"
+    if i % 2 == 0 {
+      assert_eq(b.get("user:T:\{tok}"), None)
+    } else {
+      assert_true(b.get("user:T:\{tok}") is Some(_))
+    }
+  }
+  // 4 条活 T + 3 个仍有成员的族键（u1 两枚、u0/u2 各一枚）
+  assert_eq(b.persisted_size(), 7)
+  assert_eq(file_count(dir), 8)
+  for name in @fs.readdir(dir) {
+    assert_true(!name.has_suffix(".tmp"))
+  }
+}
