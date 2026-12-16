@@ -1,6 +1,6 @@
 name = "mldong/moon-token-store"
 
-version = "0.1.27"
+version = "0.1.28"
 
 license = "Apache-2.0"
 
