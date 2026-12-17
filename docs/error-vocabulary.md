@@ -142,7 +142,7 @@ async test "被踢方拿到 KickedOut，码值稳定" {
 
 ## 4. 映射成响应码：库不规定，但给个建议表
 
-`TokenError` 是**领域错误**，不带 HTTP 语义；防腐层（v2 的 `moon-token-web`）负责映射。
+`TokenError` 是**领域错误**，不带 HTTP 语义；防腐层（`moonback`）负责映射。
 建议一张表钉死，别让每个 controller 自己发明：
 
 | 原因 | HTTP | 应用码建议 | 用户可见文案 |

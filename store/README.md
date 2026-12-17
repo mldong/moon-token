@@ -8,7 +8,7 @@
 | 包 | 装什么 |
 |---|---|
 | `port` | `TokenStore`（async trait）、`PermissionProvider`、意图补丁 `FamilyPatch`、键位 `KeySpace`、值对象（`Duration` / `Device` / `SessionStatus` / `ConcurrentPolicy` / `RenewalMode` / `MatchMode`）、错误词汇表 `TokenError`、六种记录的线格式编解码 |
-| `memory` | `MemoryStore`——v1 唯一交付的后端（惰性过期两档、族清扫、`sweep`） |
+| `memory` | `MemoryStore`——本模块交付的内存适配器（惰性过期两档、族清扫、`sweep`）；另有独立模块 `mldong/moon-token-store-file` 与 `mldong/moon-token-store-redis` |
 | — | 时钟槽 `set_clock` / `now_ms`（可注入，时效类用例靠它） |
 
 ```bash
@@ -56,6 +56,13 @@ pub(open) trait TokenStore {
   async fn get_and_del(Self, String) -> String? raise TokenError
   async fn apply(Self, FamilyPatch) -> Unit raise TokenError
   async fn sweep(Self, Int64) -> Int raise TokenError
+  async fn get_many(Self, Array[String]) -> Array[(String, String?)] raise TokenError
+  async fn list_sessions(
+    Self,
+    SessionFilter,
+    String,
+    Int,
+  ) -> SessionPage raise TokenError
 }
 ```
 

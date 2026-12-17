@@ -1,5 +1,5 @@
 ///|
-/// A 系列（A1–A30、A40–A43、A45–A58）：打在**应用层用例**上——async + 内存适配器 + 注入时钟。
+/// A 系列（A1–A30、A40–A43、A45–A63）：打在**应用层用例**上——async + 内存适配器 + 注入时钟。
 /// A31–A39 与 A44 在同目录 `grants_test.mbt`（授权快照与供数端口那一组），编号接续不重号。
 /// 黑盒测试档（`*_test.mbt`）：只有它才吃 moon.pkg 里 `for "test"` 的 import
 /// （白盒档的生成驱动找不到 `moonbitlang/async`，实测 `Error [4020]`），
@@ -331,13 +331,14 @@ async test "A17 事件：事实点各发一次、落库后才发、listener 抛�
   auth.disable("u1", @port.Duration::from_minutes(1L))
   auth.undo_disable("u1")
   let second = auth.login("u1", device="pc")
-  assert_eq(auth.logout_by_id("u1"), 2)
+  // kickout 已把这枚摘出族，logout_by_id 只该数到重新登录的那一枚
+  assert_eq(auth.logout_by_id("u1"), 1)
   assert_true(seen.contains(@event.Kicked.code()))
   assert_true(seen.contains(@event.Disabled.code()))
   assert_true(seen.contains(@event.Enabled.code()))
   assert_true(seen.contains(@event.LoggedOut.code()))
   assert_eq(auth.listener_count(), 2)
-  assert_eq(access_code(auth, result.token), @port.UnknownToken.code())
+  assert_eq(access_code(auth, result.token), @port.KickedOut.code())
   assert_eq(access_code(auth, second.token), @port.UnknownToken.code())
 }
 
@@ -871,7 +872,7 @@ async test "A48 按枚踢把绑定的 refresh 一起作废，另一枚的 refres
 }
 
 ///|
-async test "A49 摘族成员：保留窗内的墓碑不占 max_sessions 名额（kickout 会占）" {
+async test "A49 摘族成员：保留窗内的墓碑不占 max_sessions 名额（kickout 与 kickout_token 都摘）" {
   let cfg = @app.TokenConfig::default()
   cfg.max_sessions = 2
   cfg.overflow_exit = @port.Kick
@@ -886,16 +887,18 @@ async test "A49 摘族成员：保留窗内的墓碑不占 max_sessions 名额�
   assert_eq(access_code(auth, first.token), -1)
   assert_eq(access_code(auth, third.token), -1)
   assert_eq(access_code(auth, second.token), @port.KickedOut.code())
-  // 阳性对照：换成 kickout（成员保留在族里）就占住名额，最老那枚被上限剔掉
+  // 批量 kickout 走同一条 ForgetTokens：墓碑同样不占名额，最老那枚不被上限剔掉
   let other = new_auth("cap2", cfg, [], [])
   let oldest = other.login("u1", device="d1")
   advance(10L)
-  other.login("u1", device="d2") |> ignore
+  let kicked = other.login("u1", device="d2")
   advance(10L)
   assert_eq(other.kickout("u1", device="d2"), 1)
   advance(10L)
-  other.login("u1", device="d3") |> ignore
-  assert_eq(access_code(other, oldest.token), @port.KickedOut.code())
+  let newest = other.login("u1", device="d3")
+  assert_eq(access_code(other, oldest.token), -1)
+  assert_eq(access_code(other, newest.token), -1)
+  assert_eq(access_code(other, kicked.token), @port.KickedOut.code())
 }
 
 ///|
@@ -1066,4 +1069,61 @@ async test "A58 空字符串权限和角色要求不是空清单" {
     err => err.message()
   }
   assert_eq(reason, "no permission: ")
+}
+///|
+async test "A61 批量踢/顶幂等：不改写墓碑原因、不重发事件、不重置保留窗" {
+  let auth = standard()
+  let seen : Array[Int] = []
+  auth.on_event(ev => seen.push(ev.event_type.code()))
+  let t = auth.login("u1", device="pc")
+  assert_eq(seen.length(), 1)
+  assert_eq(auth.kickout("u1"), 1)
+  assert_eq(seen.length(), 2)
+  advance(auth.config.kick_grace_ms() - 1_000L)
+  assert_eq(auth.kickout("u1"), 0)
+  assert_eq(auth.supersede("u1"), 0)
+  assert_eq(seen.length(), 2)
+  assert_eq(auth.logout_by_id("u1"), 0)
+  assert_eq(seen.length(), 2)
+  assert_eq(access_code(auth, t.token), @port.KickedOut.code())
+  // 没被重写 deadline：再过 2s 越窗就回收成 UnknownToken
+  advance(2_001L)
+  assert_eq(access_code(auth, t.token), @port.UnknownToken.code())
+  // 后续 Supersede 登录也不得把 Kicked 墓碑改写成 SupersededByLogin
+  let cfg = @app.TokenConfig::default()
+  cfg.concurrent = @port.Supersede
+  let rep = new_auth("post-kick", cfg, [], [])
+  let old = rep.login("u1", device="pc")
+  assert_eq(rep.kickout("u1"), 1)
+  let fresh = rep.login("u1", device="phone")
+  assert_eq(access_code(rep, old.token), @port.KickedOut.code())
+  assert_eq(access_code(rep, fresh.token), -1)
+}
+
+///|
+async test "A62 Supersede 连续登录后族成员有界，旧墓碑保持原原因" {
+  let cfg = @app.TokenConfig::default()
+  cfg.concurrent = @port.Supersede
+  let auth = new_auth("sup-bound", cfg, [], [])
+  let first = auth.login("u1", device="pc")
+  for _ in 0..<5 {
+    advance(10L)
+    auth.login("u1", device="pc") |> ignore
+  }
+  assert_eq(auth.store.load_family("u1").members.length(), 1)
+  assert_eq(auth.get_token_list_by_login_id("u1").length(), 1)
+  assert_eq(access_code(auth, first.token), @port.SupersededByLogin.code())
+}
+
+///|
+async test "A63 对已踢墓碑按账号注销不误发 LoggedOut、不改写原因" {
+  let auth = standard()
+  let t = auth.login("u1", device="pc")
+  auth.kickout("u1") |> ignore
+  let seen : Array[Int] = []
+  auth.on_event(ev => seen.push(ev.event_type.code()))
+  assert_eq(auth.logout_by_id("u1"), 0)
+  auth.logout(t.token)
+  assert_eq(seen.length(), 0)
+  assert_eq(access_code(auth, t.token), @port.KickedOut.code())
 }

@@ -216,6 +216,7 @@ async test "GR3 首次鉴权在途时注销：结束后授权快照不得回写"
       }
     }
   }
+  assert_eq(errors, [])
   assert_eq(store.inner.get(grant_key), None)
 }
 
@@ -245,5 +246,6 @@ async test "GR4 首次鉴权在途时禁用：结束后授权快照不得回写"
       }
     }
   }
+  assert_eq(errors, [])
   assert_eq(store.inner.get(grant_key), None)
 }

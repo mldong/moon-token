@@ -324,23 +324,36 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::login(
   if !plan.supersede_tokens.is_empty() {
     self.wait_token_leases(plan.supersede_tokens, supersede_leases)
     let deadline = @policy.kick_deadline(now, self.config.kick_grace_ms())
-    // 被顶掉的会话终结：授权快照要随会话一起作废，和 kickout/logout 同一条不变量
-    self.clear_grants(plan.supersede_tokens)
-    self.clear_refresh(plan.supersede_tokens)
-    self.store.apply(
-      @port.MarkStatus(plan.supersede_tokens, @port.Superseded, deadline),
-    )
+    // 只有 Active 会话能落成墓碑：已经是 Kicked/Superseded 的旧墓碑不得被本次登录改写原因
+    let active : Array[String] = []
     for old in plan.supersede_tokens {
-      self.events.fire(
-        @event.TokenEvent::make(
-          @event.Superseded,
-          login_id,
-          dev.id,
-          old,
-          now,
-        ),
-      )
+      match self.read_session(old) {
+        Some(session) =>
+          if session.status().same(@port.Active) {
+            active.push(old)
+          }
+        None => ()
+      }
     }
+    if !active.is_empty() {
+      // 被顶掉的会话终结：授权快照要随会话一起作废，和 kickout/logout 同一条不变量
+      self.clear_grants(active)
+      self.clear_refresh(active)
+      self.store.apply(@port.MarkStatus(active, @port.Superseded, deadline))
+      for old in active {
+        self.events.fire(
+          @event.TokenEvent::make(
+            @event.Superseded,
+            login_id,
+            dev.id,
+            old,
+            now,
+          ),
+        )
+      }
+    }
+    // 旧成员（含已是墓碑的脏行）统一摘族：墓碑不占 max_sessions 名额，也不被下次登录重数进来
+    self.store.apply(@port.ForgetTokens(login_id, plan.supersede_tokens))
   }
   let result = self.issue(login_id, dev, use_remember, extra)
   self.events.fire(
@@ -484,7 +497,10 @@ async fn[S, P] TokenAuth::wait_token_leases(
 }
 
 ///|
-/// 墓碑族操作：踢人/顶人共用，只换状态与事件类型
+/// 墓碑族操作：踢人/顶人共用，只换状态与事件类型。
+/// 只对仍为 Active 的令牌落墓碑、清快照、撤 refresh 并各发一次事件；
+/// 已墓碑的一律跳过（幂等，不改写原因、不延长保留窗），并把全部旧成员摘出反查族，
+/// 让保留窗内的墓碑不再被 `max_sessions` 或后续批量操作数进来。
 async fn[S : @port.TokenStore, P] TokenAuth::mark_tokens(
   self : TokenAuth[S, P],
   login_id : String,
@@ -497,14 +513,28 @@ async fn[S : @port.TokenStore, P] TokenAuth::mark_tokens(
   } else {
     let now = @port.now_ms()
     let deadline = @policy.kick_deadline(now, self.config.kick_grace_ms())
-    self.clear_refresh(targets)
-    self.store.apply(@port.MarkStatus(targets, status, deadline))
+    let active : Array[String] = []
     for token in targets {
-      self.events.fire(
-        @event.TokenEvent::make(event_type, login_id, "", token, now),
-      )
+      match self.read_session(token) {
+        Some(session) =>
+          if session.status().same(@port.Active) {
+            active.push(token)
+          }
+        None => ()
+      }
     }
-    targets.length()
+    if !active.is_empty() {
+      self.clear_refresh(active)
+      self.clear_grants(active)
+      self.store.apply(@port.MarkStatus(active, status, deadline))
+      for token in active {
+        self.events.fire(
+          @event.TokenEvent::make(event_type, login_id, "", token, now),
+        )
+      }
+    }
+    self.store.apply(@port.ForgetTokens(login_id, targets))
+    active.length()
   }
 }
 
@@ -526,47 +556,59 @@ async fn[S : @port.TokenStore, P] TokenAuth::evict_overflow(
     }
   }
   self.wait_token_leases(tokens, leases)
+  let active : Array[String] = []
+  let stale : Array[String] = []
   let refresh_keys : Array[String] = []
   for old in tokens {
     match self.read_session(old) {
-      None => ()
-      Some(session) => {
-        let bound = session.refresh_token()
-        if !bound.is_empty() {
-          refresh_keys.push(self.keys.refresh(bound))
+      None => stale.push(old)
+      Some(session) =>
+        if session.status().same(@port.Active) {
+          active.push(old)
+          let bound = session.refresh_token()
+          if !bound.is_empty() {
+            refresh_keys.push(self.keys.refresh(bound))
+          }
+        } else {
+          stale.push(old)
+        }
+    }
+  }
+  self.clear_grants(active)
+  let deadline = @policy.kick_deadline(now, self.config.kick_grace_ms())
+  if !active.is_empty() {
+    match self.config.overflow_exit {
+      @port.Logout => {
+        self.store.apply(@port.RemoveTokens(login_id, active))
+        for old in active {
+          self.events.fire(
+            @event.TokenEvent::make(@event.LoggedOut, login_id, "", old, now),
+          )
+        }
+      }
+      @port.Kick => {
+        self.store.apply(@port.MarkStatus(active, @port.Kicked, deadline))
+        self.store.apply(@port.ForgetTokens(login_id, active))
+        for old in active {
+          self.events.fire(
+            @event.TokenEvent::make(@event.Kicked, login_id, "", old, now),
+          )
+        }
+      }
+      @port.Supersede => {
+        self.store.apply(@port.MarkStatus(active, @port.Superseded, deadline))
+        self.store.apply(@port.ForgetTokens(login_id, active))
+        for old in active {
+          self.events.fire(
+            @event.TokenEvent::make(@event.Superseded, login_id, "", old, now),
+          )
         }
       }
     }
   }
-  self.clear_grants(tokens)
-  let deadline = @policy.kick_deadline(now, self.config.kick_grace_ms())
-  match self.config.overflow_exit {
-    @port.Logout => {
-      self.store.apply(@port.RemoveTokens(login_id, tokens))
-      for old in tokens {
-        self.events.fire(
-          @event.TokenEvent::make(@event.LoggedOut, login_id, "", old, now),
-        )
-      }
-    }
-    @port.Kick => {
-      self.store.apply(@port.MarkStatus(tokens, @port.Kicked, deadline))
-      self.store.apply(@port.ForgetTokens(login_id, tokens))
-      for old in tokens {
-        self.events.fire(
-          @event.TokenEvent::make(@event.Kicked, login_id, "", old, now),
-        )
-      }
-    }
-    @port.Supersede => {
-      self.store.apply(@port.MarkStatus(tokens, @port.Superseded, deadline))
-      self.store.apply(@port.ForgetTokens(login_id, tokens))
-      for old in tokens {
-        self.events.fire(
-          @event.TokenEvent::make(@event.Superseded, login_id, "", old, now),
-        )
-      }
-    }
+  if !stale.is_empty() {
+    // 族里残留的墓碑/缺会话成员只摘索引，不动 `T:` 墓碑本身与保留窗
+    self.store.apply(@port.ForgetTokens(login_id, stale))
   }
   if !refresh_keys.is_empty() {
     self.store.apply(@port.RemoveKeys(refresh_keys))
@@ -579,31 +621,36 @@ async fn[S : @port.TokenStore, P] TokenAuth::evict_overflow(
 async fn[S : @port.TokenStore, P] TokenAuth::logout_locked(
   self : TokenAuth[S, P],
   token : String,
-) -> Unit raise @port.TokenError {
+) -> Bool raise @port.TokenError {
   let lease = token_gates.lease(self.keys.token(token))
   defer lease.release()
   lease.wait()
   match self.read_session(token) {
-    None => ()
-    Some(session) => {
-      let login_id = session.login_id()
-      let refresh = session.refresh_token()
-      self.store.apply(@port.RemoveTokens(login_id, [token]))
-      if !refresh.is_empty() {
-        self.store.apply(@port.RemoveKeys([self.keys.refresh(refresh)]))
+    None => false
+    Some(session) =>
+      if !session.status().same(@port.Active) {
+        // 已踢/已顶的墓碑归保留窗管：不删键、不误发 LoggedOut、不改写墓碑原因
+        false
+      } else {
+        let login_id = session.login_id()
+        let refresh = session.refresh_token()
+        self.store.apply(@port.RemoveTokens(login_id, [token]))
+        if !refresh.is_empty() {
+          self.store.apply(@port.RemoveKeys([self.keys.refresh(refresh)]))
+        }
+        // 快照跟着会话一起作废：下一次登录必须重新问业务
+        self.clear_grants([token])
+        self.events.fire(
+          @event.TokenEvent::make(
+            @event.LoggedOut,
+            login_id,
+            session.device().id,
+            token,
+            @port.now_ms(),
+          ),
+        )
+        true
       }
-      // 快照跟着会话一起作废：下一次登录必须重新问业务
-      self.clear_grants([token])
-      self.events.fire(
-        @event.TokenEvent::make(
-          @event.LoggedOut,
-          login_id,
-          session.device().id,
-          token,
-          @port.now_ms(),
-        ),
-      )
-    }
   }
 }
 
@@ -621,7 +668,7 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::logout(
       let account_lease = account_gates.lease(account_key)
       defer account_lease.release()
       account_lease.wait()
-      self.logout_locked(token)
+      self.logout_locked(token) |> ignore
     }
   }
 }
@@ -638,10 +685,13 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::logout_by_id(
   account_lease.wait()
   let fam = self.load_family(login_id)
   let targets = targets_of(fam, device)
+  let mut removed = 0
   for token in targets {
-    self.logout_locked(token)
+    if self.logout_locked(token) {
+      removed += 1
+    }
   }
-  targets.length()
+  removed
 }
 
 ///|
@@ -663,7 +713,6 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::kickout(
     }
   }
   self.wait_token_leases(targets, leases)
-  self.clear_grants(targets)
   self.mark_tokens(login_id, targets, @port.Kicked, @event.Kicked)
 }
 
@@ -747,7 +796,6 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::supersede(
     }
   }
   self.wait_token_leases(targets, leases)
-  self.clear_grants(targets)
   self.mark_tokens(login_id, targets, @port.Superseded, @event.Superseded)
 }
 

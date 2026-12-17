@@ -62,7 +62,7 @@ python "$REPO/scripts/check_traces.py"
 
 check_pkg() {
   # $1=运行目录 $2=包选择子（registry 模式留空＝跑当前模块唯一的包；
-  #    source 模式给相对目录，因为工作区里还挂着 store/core，不加选择子会把库的 61 条一起跑，
+  #    source 模式给相对目录，因为工作区里还挂着 store/core，不加选择子会把库的全部用例一起跑，
   #    那样"这份文档一个用例都没收到"的死格判据就永远看不见真相）$3=展示名
   local dir="$1" sel="$2" label="$3" test_log tests_n
   (

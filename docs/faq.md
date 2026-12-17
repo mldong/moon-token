@@ -4,9 +4,9 @@
 
 ## Q1 进程重启，会话全没了？
 
-对。v1 只交付内存档，这是设计而不是缺陷——它换来"零外部依赖、本地 `moon add` 就能跑"。
-要持久化就实现 `TokenStore` 那八个方法（Redis / SQL 都行），库这边一行不改：
-见 [存储端口](storage-port.md) §6 的换后端清单。
+默认交付的是内存档（`mldong/moon-token-store`），这是设计而不是缺陷——它换来"零外部依赖、本地 `moon add` 就能跑"。
+需要持久化可直接换 `mldong/moon-token-store-file`，多实例共享可换 `mldong/moon-token-store-redis`；
+也可实现 `TokenStore` 那八个方法（如 SQL），库这边一行不改：见 [存储端口](storage-port.md) §6 的换后端清单。
 
 ## Q2 多实例部署怎么办？
 

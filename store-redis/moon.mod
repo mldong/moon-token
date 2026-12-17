@@ -1,6 +1,6 @@
 name = "mldong/moon-token-store-redis"
 
-version = "0.1.29"
+version = "0.1.30"
 
 license = "Apache-2.0"
 
@@ -29,7 +29,7 @@ keywords = [
 ]
 
 import {
-  "mldong/moon-token-store@0.1.29",
+  "mldong/moon-token-store@0.1.30",
   "oboard/redis@0.2.3",
   "moonbitlang/async@0.22.7",
 }
