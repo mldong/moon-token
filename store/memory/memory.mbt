@@ -148,8 +148,9 @@ fn MemoryStore::revise_token(
             None => ()
           }
           record.expire_at = logical_expire_at
-          entry.payload = record.encode()
-          entry.expire_at = key_expire_at
+          // 替换条目而不是改写旧对象：别的协程可能正拿着旧 Entry 做落盘快照，
+          // 原地改字段会让它在挂起结束后把新值记进 persisted，而盘上写的还是旧载荷。
+          self.entries[key] = Entry::make(record.encode(), key_expire_at)
         }
       }
     }
@@ -291,8 +292,7 @@ pub fn MemoryStore::sweep_at(self : MemoryStore, now : Int64) -> Int {
             if members_changed {
               fam.version += 1L
             }
-            entry.payload = fam.encode()
-            entry.expire_at = fam.max_expire()
+            self.entries[key] = Entry::make(fam.encode(), fam.max_expire())
           }
         }
       }

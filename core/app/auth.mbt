@@ -324,6 +324,8 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::login(
   if !plan.supersede_tokens.is_empty() {
     self.wait_token_leases(plan.supersede_tokens, supersede_leases)
     let deadline = @policy.kick_deadline(now, self.config.kick_grace_ms())
+    // 被顶掉的会话终结：授权快照要随会话一起作废，和 kickout/logout 同一条不变量
+    self.clear_grants(plan.supersede_tokens)
     self.clear_refresh(plan.supersede_tokens)
     self.store.apply(
       @port.MarkStatus(plan.supersede_tokens, @port.Superseded, deadline),
@@ -970,14 +972,15 @@ async fn[S : @port.TokenStore, P : @port.PermissionProvider] TokenAuth::load_gra
   extra : Map[String, String],
 ) -> @port.PermissionRecord raise @port.TokenError {
   let key = self.keys.grants(token)
-  match self.cached_grants(key) {
-    Some(record) => return record
-    None => ()
-  }
+  // 授权闸覆盖整段「读快照—未命中取数—回填」：终结动作（注销/踢/顶/禁用/轮转）的
+  // clear_grants 也拿同一张闸，所以它们要么排在取数之前（重读必 miss、重问业务），
+  // 要么排在回填之后（把刚写的快照删掉）——不会出现“先清后写”把快照写回来。
+  // 放在首读之前是必需的：若只在 miss 后拿闸，终结动作可能在首读挂起时清空、
+  // 再在等闸后把旧结果回填（GR3/GR4 钉住）。终止类操作持 token 闸/ban 闸，
+  // verify 通过后的这枚会话不会再被终结，锁序仍是 account→token→ban→grant。
   let lease = grant_gates.lease(key)
   defer lease.release()
   lease.wait()
-  // 等闸期间可能已经有人回填；重读命中就直接复用，不再问业务。
   match self.cached_grants(key) {
     Some(record) => return record
     None => ()
@@ -1307,6 +1310,8 @@ pub async fn[S : @port.TokenStore, P] TokenAuth::rotate(
     None => None
     Some(old_session) => Some(old_session.extras())
   }
+  // 旧 access 整枚作废：它的授权快照同键作废，别留在存储里等 TTL
+  self.clear_grants([binding.access_token])
   self.store.apply(@port.RemoveTokens(binding.login_id, [binding.access_token]))
   let result = self.issue(
     binding.login_id,

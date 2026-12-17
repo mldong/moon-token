@@ -75,6 +75,11 @@ async fn FileStore::write_entry(
   entry : @mem.Entry,
 ) -> Unit raise @port.TokenError {
   let target = path_of(self.dir, key)
+  // 先拍快照再做异步写：写盘期间内存条目可能被别的协程替换或原地改写，
+  // persisted 镜像必须记「这次真正写到盘上的那一份」，否则下一路 diff 会误判为已落盘。
+  let payload = entry.payload
+  let expire_at = entry.expire_at
+  let snapshot = @mem.Entry::make(payload, expire_at)
   self.seq += 1
   let tmp = "\{target}.\{self.opened_at}.\{self.seq}.tmp"
   let mode : @fs.SyncMode = if self.durable {
@@ -83,12 +88,12 @@ async fn FileStore::write_entry(
     @fs.NoSync
   }
   try {
-    @fs.write_file(tmp, envelope_of(key, entry), sync=mode)
+    @fs.write_file(tmp, envelope_of(key, snapshot), sync=mode)
     @fs.rename(tmp, target, replace=true)
   } catch {
     err => raise @port.Store("写键 " + key + " 失败：\{err}")
   }
-  self.persisted[key] = @mem.Entry::make(entry.payload, entry.expire_at)
+  self.persisted[key] = @mem.Entry::make(payload, expire_at)
 }
 
 ///|
