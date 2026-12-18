@@ -31,9 +31,9 @@ if grep -q "SKIP RS" "$log"; then
   echo "GATE FAIL: 有 RS 用例被跳过，跳过等于没测" >&2
   exit 1
 fi
-if ! grep -q "Total tests: 168" "$log"; then
+if ! grep -q "Total tests: 172" "$log"; then
   tail -3 "$log"
-  echo "GATE FAIL: 条数不是 168" >&2
+  echo "GATE FAIL: 条数不是 172" >&2
   exit 1
 fi
 if ! grep -q "failed: 0" "$log"; then
@@ -42,4 +42,4 @@ if ! grep -q "failed: 0" "$log"; then
   exit 1
 fi
 tail -2 "$log"
-echo "GATE PASS(redis): 168 条全绿、RS1–RS11 真跑无跳过（host=${MT_REDIS_HOST} db=${MT_REDIS_DB:-0}）"
+echo "GATE PASS(redis): 172 条全绿、RS1–RS11 真跑无跳过（host=${MT_REDIS_HOST} db=${MT_REDIS_DB:-0}）"
