@@ -143,7 +143,7 @@ moon test --target wasm token_example_test.mbt
 ```
 
 测试应通过，并分别断言登录号为 `u1`、被踢后的原因为 `not login: KickedOut`。
-注意 `wasm-gc` 档不收集 `async test`（显示 0 条、退出码仍是 0），跑测试用默认 wasm 档。
+注意 `wasm-gc` 档对 `async test` 的行为随工具链漂移——旧代静默丢弃（显示 0 条、退出码 0），当前代直接编译失败（退出码非 0）——跑测试一律用默认 wasm 档。
 
 ### 守卫最小形状
 

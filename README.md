@@ -274,7 +274,7 @@ bash scripts/gate.sh     # 本地门禁：零警告 + 用例条数与矩阵一�
 |---|---|
 | 检查 | `moon check --target wasm`——**零警告口径**：本仓告警出现即红；依赖树里官方实验包（如 async）的告警不算本仓的账，判据见 `scripts/own-warn.sh` |
 | 构建 | `moon build`，wasm 与 native 双档 |
-| 测试 | `moon test`，wasm 与 native 双档，并**断言用例条数**（wasm-gc 档会静默丢弃 `async test` 还报 passed，所以条数是硬判据、不是顺带看一眼） |
+| 测试 | `moon test`，wasm 与 native 双档，并**断言用例条数**（wasm-gc 档对 `async test` 随工具链漂移：旧代静默丢弃还报 passed，当前代直接编译失败；所以条数是硬判据、不是顺带看一眼） |
 | 可复现 | README 那段最小用法 + `docs/` 全部代码块 + 各模块 README，逐字灌进独立工程真编译真跑，同样判零警告；另有一道只按页面 `moon add` 清单装的安装面闸 |
 | 公开面痕迹 | 静态闸扫整棵树三类痕迹：本机才成立的地址、面向评审而非用户的口径字样、反引号点出仓内并不存在的文件；命中即红并报 `文件:行号`，判据与自检见 `scripts/check_traces.py` |
 

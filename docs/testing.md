@@ -108,7 +108,7 @@ assert_eq(r, "KickedOut")
 - **恒 skip 的套件**：环境不齐时整批跳过还报绿——`moon test` 的退出码 0 不等于"跑过了"。
   本仓的门禁因此断言 `Total tests` 的**条数**（`scripts/gate.sh` 与 CI 各钉一枚当前值，
   增删用例要同步改），而不是只看退出码。
-- **wasm-gc 档静默丢用例**：`async test` 在 wasm-gc 下会被整片丢弃且仍报 passed。
+- **wasm-gc 档不可当测试档**：`async test` 在 wasm-gc 下的行为随工具链漂移——旧代被整片丢弃仍报 passed，当前代直接编译失败（退出码非 0）；条数断言只对 wasm 与 native 两档生效。
   所以口径钉在 `preferred_target = "wasm"`，native 交给 CI。
 
 ## 3. 时效类：拨时钟，不要 sleep
